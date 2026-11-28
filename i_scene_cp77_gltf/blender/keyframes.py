@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import struct
 from functools import cache
 
 import bpy
@@ -614,62 +612,6 @@ def curve_coordinates(curve, *, sort=False):
     return frames, values
 
 
-def property_curve_fingerprint(curve_map, data_path: str, width: int) -> str:
-    digest = hashlib.sha256()
-    digest.update(data_path.encode("utf-8"))
-    digest.update(struct.pack("<I", int(width)))
-    for component in range(width):
-        curve = curve_map.get((data_path, component))
-        digest.update(struct.pack("<I", component))
-        if curve is None:
-            digest.update(b"missing")
-            continue
-        digest.update(str(getattr(curve, "extrapolation", "CONSTANT")).encode("utf-8"))
-        digest.update(b"\x01" if bool(getattr(curve, "mute", False)) else b"\x00")
-        modifiers = tuple(getattr(curve, "modifiers", ()))
-        digest.update(struct.pack("<I", len(modifiers)))
-        for modifier in modifiers:
-            digest.update(str(getattr(modifier, "type", "")).encode("utf-8"))
-
-        sampled = not len(curve.keyframe_points) and bool(len(curve.sampled_points))
-        points = curve.sampled_points if sampled else curve.keyframe_points
-        digest.update(struct.pack("<I", len(points)))
-        if not len(points):
-            continue
-        coordinates = np.empty(len(points) * 2, dtype=np.float32)
-        points.foreach_get("co", coordinates)
-        digest.update(coordinates.tobytes())
-        if sampled:
-            digest.update(b"SAMPLED")
-        else:
-            interpolations = np.empty(len(points), dtype=np.int32)
-            points.foreach_get("interpolation", interpolations)
-            digest.update(interpolations.tobytes())
-            if len(points) < 2 or not np.any(
-                interpolations == keyframe_interpolation_value("BEZIER")
-            ):
-                continue
-            for name in ("handle_left_type", "handle_right_type"):
-                values = np.empty(len(points), dtype=np.int32)
-                points.foreach_get(name, values)
-                digest.update(values.tobytes())
-            for name in ("handle_left", "handle_right"):
-                values = np.empty(len(points) * 2, dtype=np.float32)
-                points.foreach_get(name, values)
-                digest.update(values.tobytes())
-    return digest.hexdigest()
-
-
-def transform_curve_fingerprint(curve_map, paths) -> str:
-    """Track all transform dependencies when rest-pivot conversion couples channels"""
-    digest = hashlib.sha256()
-    for name, width in (("location", 3), ("rotation_quaternion", 4), ("scale", 3)):
-        digest.update(
-            property_curve_fingerprint(curve_map, paths[name], width).encode("ascii")
-        )
-    return digest.hexdigest()
-
-
 def curve_key_frames(curve) -> np.ndarray:
     return curve_coordinates(curve)[0]
 
@@ -732,28 +674,3 @@ def evaluate_property(curve_map, data_path, width, frames, defaults):
             count=len(frames),
         )
     return result, curves
-
-
-def scalar_curve_fingerprints(curve):
-    """Capture scalar key data and interpolation state without per-key Python access"""
-    sampled = not len(curve.keyframe_points) and bool(len(curve.sampled_points))
-    points = curve.sampled_points if sampled else curve.keyframe_points
-    coordinates = np.empty(len(points) * 2, dtype=np.float32)
-    points.foreach_get("co", coordinates)
-    coordinate_hash = hashlib.sha256(coordinates.tobytes()).hexdigest()
-    digest = hashlib.sha256()
-    digest.update(str(curve.data_path).encode("utf-8"))
-    digest.update(coordinates.tobytes())
-    if sampled:
-        digest.update(b"SAMPLED")
-    else:
-        for name in ("handle_left", "handle_right"):
-            values = np.empty(len(points) * 2, dtype=np.float32)
-            points.foreach_get(name, values)
-            digest.update(values.tobytes())
-        for name in ("interpolation", "handle_left_type", "handle_right_type"):
-            values = np.empty(len(points), dtype=np.int32)
-            points.foreach_get(name, values)
-            digest.update(values.tobytes())
-    digest.update(str(curve.extrapolation).encode("ascii"))
-    return {"coordinates": coordinate_hash, "curve": digest.hexdigest()}

@@ -24,15 +24,35 @@ def matrix_from_flat(values):
     return Matrix((flat[0:4], flat[4:8], flat[8:12], flat[12:16]))
 
 
-def object_world_matrix(obj):
-    """World matrix composed from the object's own and its object parents' transforms"""
+def object_world_matrix(obj, _following=frozenset()):
+    """World matrix composed from the object's own and its object parents' transforms and its Child Of constraints, with bones at rest"""
     if obj.parent is None:
-        return obj.matrix_basis.copy()
-    if obj.parent_type != "OBJECT":
+        world = obj.matrix_basis.copy()
+    elif obj.parent_type != "OBJECT":
         return obj.matrix_world.copy()
-    return (
-        object_world_matrix(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
-    )
+    else:
+        world = (
+            object_world_matrix(obj.parent, _following)
+            @ obj.matrix_parent_inverse
+            @ obj.matrix_basis
+        )
+    following = _following | {obj.as_pointer()}
+    for constraint in getattr(obj, "constraints", ()):
+        target = constraint.target if constraint.type == "CHILD_OF" else None
+        if (
+            target is None
+            or constraint.mute
+            or constraint.influence == 0.0
+            or target.as_pointer() in following
+        ):
+            continue
+        frame = object_world_matrix(target, following)
+        if constraint.subtarget and target.type == "ARMATURE":
+            bone = target.data.bones.get(constraint.subtarget)
+            if bone is not None:
+                frame = frame @ bone.matrix_local
+        world = frame @ constraint.inverse_matrix @ world
+    return world
 
 
 def instance_matrix(instance, scale=1):

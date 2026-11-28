@@ -1,37 +1,32 @@
 from __future__ import annotations
 
-import errno
 import os
 import struct
 from contextlib import contextmanager
+
+from .paths import accessible_path
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def file_size(path) -> int:
     """Return the size of a local asset through the filesystem boundary"""
-    return os.path.getsize(os.fspath(path))
+    return os.path.getsize(accessible_path(path))
 
 
 @contextmanager
 def binary_reader(path):
-    with open(os.fspath(path), "rb") as stream:
+    with open(accessible_path(path), "rb") as stream:
         yield stream
 
 
-def rename_file(source, target) -> None:
-    if os.path.exists(target):
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), target)
-    os.rename(source, target)
-
-
 def read_bytes(path) -> bytes:
-    with open(os.fspath(path), "rb") as stream:
+    with open(accessible_path(path), "rb") as stream:
         return stream.read()
 
 
 def read_prefix(path, size: int) -> bytes:
-    with open(os.fspath(path), "rb") as stream:
+    with open(accessible_path(path), "rb") as stream:
         return stream.read(max(0, int(size)))
 
 
@@ -49,7 +44,7 @@ def png_size(path) -> tuple[int, int] | None:
 
 def warm_file(path, *, chunk_size: int = 1024 * 1024) -> int:
     total = 0
-    with open(os.fspath(path), "rb") as stream:
+    with open(accessible_path(path), "rb") as stream:
         while True:
             chunk = stream.read(max(4096, int(chunk_size)))
             if not chunk:

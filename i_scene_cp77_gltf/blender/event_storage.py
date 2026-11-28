@@ -1,6 +1,3 @@
-import copy
-import json
-
 from ..animation.domain.clip.tracks import entry_value
 from ..animation.model.events.codec import event_array
 from ..animation.model.events.schema import (
@@ -12,14 +9,6 @@ from ..animation.model.events.schema import (
     SIDES,
     WORKSPOT_ACTION_TYPES,
 )
-from ..assetio.values import json_object, plain_value
-
-
-def _store_source(item, value):
-    if hasattr(item, "source_json"):
-        item.source_json = json.dumps(
-            plain_value(value), ensure_ascii=False, separators=(",", ":")
-        )
 
 
 def _set_optional(entry, key, value):
@@ -29,10 +18,8 @@ def _set_optional(entry, key, value):
         entry.pop(key, None)
 
 
-def load_events_to_collection(action):
-    raw = entry_value(action, "animEvents")
-    if raw is None:
-        return False
+def load_events_to_collection(action, raw):
+    """Fill the action's event list from a clip's animEvents"""
     try:
         raw_events = event_array(raw, getattr(action, "name", ""))
     except ValueError:
@@ -41,6 +28,8 @@ def load_events_to_collection(action):
     if events is None:
         return False
     events.clear()
+    # WolvenKit keeps a clip's events when the GLB lists none, so the export says when an imported clip lost them all.
+    action["cp77_imported_event_count"] = len(raw_events)
     for raw_event in raw_events:
         event = events.add()
         source_type = str(entry_value(raw_event, "type", "Simple") or "Simple")
@@ -51,7 +40,6 @@ def load_events_to_collection(action):
         event.duration_in_frames = int(
             entry_value(raw_event, "durationInFrames", 0) or 0
         )
-        _store_source(event, raw_event)
 
         raw_switches = entry_value(raw_event, "switches")
         if raw_switches:
@@ -65,7 +53,6 @@ def load_events_to_collection(action):
                     switch = event.switches.add()
                     switch.name = str(entry_value(raw_switch, "name", ""))
                     switch.value = str(entry_value(raw_switch, "value", ""))
-                    _store_source(switch, raw_switch)
 
         raw_param_curves = entry_value(raw_event, "paramCurves")
         if raw_param_curves and hasattr(raw_param_curves, "__iter__"):
@@ -85,7 +72,6 @@ def load_events_to_collection(action):
                 param.exit_curve_time = float(
                     entry_value(raw_param, "exitCurveTime", 1.0) or 0.0
                 )
-                _store_source(param, raw_param)
         else:
             raw_params = entry_value(raw_event, "params")
             if raw_params:
@@ -100,7 +86,6 @@ def load_events_to_collection(action):
                     param = event.params.add()
                     param.name = str(entry_value(raw_param, "name", ""))
                     param.value = float(entry_value(raw_param, "value", 0.0) or 0.0)
-                    _store_source(param, raw_param)
 
         raw_dynamic = entry_value(raw_event, "dynamicParams")
         if raw_dynamic and hasattr(raw_dynamic, "__iter__"):
@@ -191,33 +176,26 @@ def load_events_to_collection(action):
                 action_item.fallback_slot = str(
                     entry_value(raw_action, "fallbackSlot", "") or ""
                 )
-                _store_source(action_item, raw_action)
 
     action.cp77_anim_events_index = 0 if len(events) else -1
-    action["_cp77_events_loaded"] = True
     return True
 
 
 def _event_base(event):
-    source = json_object(getattr(event, "source_json", ""))
+    # A game type the event list has no entry for stays as it was imported until the user picks another type.
     source_type = getattr(event, "source_event_type", "")
     event_type = event.event_type
     if source_type and source_type not in EVENT_TYPES and event_type == "Simple":
-        output_type = source_type
-    else:
-        output_type = event_type
-        if source_type and source_type != output_type:
-            source = {}
-    entry = copy.deepcopy(source)
-    entry["type"] = output_type
-    entry["eventName"] = event.event_name
-    entry["startFrame"] = event.start_frame
-    entry["durationInFrames"] = event.duration_in_frames
-    return entry
+        event_type = source_type
+    return {
+        "type": event_type,
+        "eventName": event.event_name,
+        "startFrame": event.start_frame,
+        "durationInFrames": event.duration_in_frames,
+    }
 
 
 def _workspot_action_payload(item):
-    source = json_object(getattr(item, "source_json", ""))
     source_type = getattr(item, "source_action_type", "")
     action_type = item.action_type
     if (
@@ -225,16 +203,8 @@ def _workspot_action_payload(item):
         and source_type not in WORKSPOT_ACTION_TYPES
         and action_type == "EquipItemToSlot"
     ):
-        output_type = source_type
-    else:
-        output_type = action_type
-        if source_type and source_type != output_type:
-            source = {}
-    result = copy.deepcopy(source)
-    result.pop("$type", None)
-    result["actionType"] = output_type
-    if output_type not in WORKSPOT_ACTION_TYPES:
-        return result
+        return {"actionType": source_type}
+    result = {"actionType": action_type}
     if action_type == "EquipItemToSlot":
         result["item"] = item.item
         result["itemSlot"] = item.item_slot
@@ -271,20 +241,10 @@ def _workspot_action_payload(item):
     return result
 
 
-def save_events_to_idproperty(action):
-    events = getattr(action, "cp77_anim_events", None)
-    if events is None or len(events) == 0:
-        if not entry_value(action, "_cp77_events_loaded", False):
-            return False
-        existing = entry_value(action, "animEvents")
-        if existing is not None and hasattr(existing, "__len__") and len(existing) > 0:
-            return False
-        if "animEvents" in action:
-            del action["animEvents"]
-        return True
-
+def event_payload(action) -> list[dict]:
+    """The action's event list as WolvenKit's animEvents"""
     result = []
-    for event in events:
+    for event in getattr(action, "cp77_anim_events", ()):
         entry = _event_base(event)
         event_type = event.event_type
         if event_type == "Sound":
@@ -294,24 +254,17 @@ def save_events_to_idproperty(action):
                 entry.pop("switches", None)
             if len(event.params):
                 entry["params"] = {item.name: item.value for item in event.params}
-                curves = []
-                for item in event.params:
-                    curve = json_object(getattr(item, "source_json", ""))
-                    curve.update(
-                        {
-                            "name": item.name,
-                            "value": item.value,
-                            "enterCurveType": item.enter_curve_type,
-                            "enterCurveTime": item.enter_curve_time,
-                            "exitCurveType": item.exit_curve_type,
-                            "exitCurveTime": item.exit_curve_time,
-                        }
-                    )
-                    curves.append(curve)
-                entry["paramCurves"] = curves
-            else:
-                entry.pop("params", None)
-                entry.pop("paramCurves", None)
+                entry["paramCurves"] = [
+                    {
+                        "name": item.name,
+                        "value": item.value,
+                        "enterCurveType": item.enter_curve_type,
+                        "enterCurveTime": item.enter_curve_time,
+                        "exitCurveType": item.exit_curve_type,
+                        "exitCurveTime": item.exit_curve_time,
+                    }
+                    for item in event.params
+                ]
             dynamic = [
                 value.strip()
                 for value in event.dynamic_params.split(",")
@@ -319,15 +272,11 @@ def save_events_to_idproperty(action):
             ]
             if dynamic:
                 entry["dynamicParams"] = dynamic
-            else:
-                entry.pop("dynamicParams", None)
             _set_optional(entry, "metadataContext", event.metadata_context)
             _set_optional(entry, "onlyPlayOn", event.only_play_on)
             _set_optional(entry, "dontPlayOn", event.dont_play_on)
             if event.player_gender_alt != "None":
                 entry["playerGenderAlt"] = event.player_gender_alt
-            else:
-                entry.pop("playerGenderAlt", None)
         elif event_type == "SoundFromEmitter":
             _set_optional(entry, "emitterName", event.emitter_name)
         elif event_type in {"Effect", "ItemEffect"}:
@@ -337,7 +286,6 @@ def save_events_to_idproperty(action):
             entry["sequenceShift"] = event.sequence_shift
             entry["breakAllLoopsOnStop"] = event.break_all_loops_on_stop
         elif event_type == "Valued":
-            entry.pop("value", None)
             entry["eventValue"] = event.event_value
         elif event_type == "FoleyAction":
             _set_optional(entry, "actionName", event.action_name)
@@ -348,7 +296,6 @@ def save_events_to_idproperty(action):
         elif event_type == "FootIK":
             entry["leg"] = event.leg
         elif event_type == "FootPhase":
-            entry.pop("phase", None)
             entry["footPhase"] = event.foot_phase
         elif event_type == "GameplayVo":
             _set_optional(entry, "voContext", event.vo_context)
@@ -361,8 +308,5 @@ def save_events_to_idproperty(action):
                 entry["workspotActions"] = [
                     _workspot_action_payload(item) for item in event.workspot_actions
                 ]
-            else:
-                entry.pop("workspotActions", None)
         result.append(entry)
-    action["animEvents"] = result
-    return True
+    return result

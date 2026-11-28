@@ -5,7 +5,12 @@ from datetime import UTC, datetime
 
 from .catalog import ResourceKind
 from .diagnostics import IssueSeverity
-from .paths import strip_json_suffix
+from .paths import (
+    is_local_absolute,
+    split_source_raw_root,
+    split_source_tree_root,
+    strip_json_suffix,
+)
 from .validation import ValidationProfile, validate_payload
 
 SUPPORTED_WOLVENKIT_VERSION = "8.18.2"
@@ -47,6 +52,23 @@ def patch_2_5_header(archive_file_name: str) -> dict:
         PATCH_2_5_WOLVENKIT_VERSION,
         PATCH_2_5_GAME_VERSION,
     )
+
+
+def archive_depot_path(source_path: str, document: dict | None) -> str:
+    """The depot path of the file at source_path, from its document's header when that names one"""
+    header = document.get("Header", {}) if isinstance(document, dict) else {}
+    value = str(header.get("ArchiveFileName", "") or "")
+    if value and not is_local_absolute(value):
+        return strip_json_suffix(value)
+    if value:
+        _archive_root, depot_path = split_source_tree_root(value, "archive")
+        if depot_path:
+            return strip_json_suffix(depot_path.replace("/", "\\"))
+    if source_path and not is_local_absolute(source_path):
+        # A bundled rig's part path is already relative to the depot.
+        return strip_json_suffix(str(source_path).replace("/", "\\"))
+    _root, relative = split_source_raw_root(source_path)
+    return strip_json_suffix(str(relative or value or source_path).replace("/", "\\"))
 
 
 def validate_physics_payload(payload: dict, filepath: str) -> None:

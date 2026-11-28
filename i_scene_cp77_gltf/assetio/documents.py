@@ -15,9 +15,10 @@ from .catalog import (
 )
 from .diagnostics import IssueSeverity, ResourceIssue, ValidationResult
 from .files import read_bytes, warm_file
-from .paths import LocalPath
+from .paths import LocalPath, accessible_path
 from .resolver import full_suffix
 from .validation import ValidationProfile, validate_payload
+from .values import json_int
 
 _LOG = get_logger(__name__)
 
@@ -31,7 +32,7 @@ class FileIdentity:
     @classmethod
     def from_path(cls, path):
         local = LocalPath.from_value(path)
-        stat_result = os.stat(local.value)
+        stat_result = os.stat(accessible_path(local.value))
         mtime_ns = getattr(
             stat_result, "st_mtime_ns", int(stat_result.st_mtime * 1_000_000_000)
         )
@@ -73,7 +74,9 @@ def _decode_json_bytes(data, path, constants=None):
         return float(name)
 
     try:
-        return json.loads(data.decode("utf-8-sig"), parse_constant=record_constant)
+        return json.loads(
+            data.decode("utf-8-sig"), parse_constant=record_constant, parse_int=json_int
+        )
     except UnicodeDecodeError as error:
         raise DocumentLoadError(
             ResourceIssue(

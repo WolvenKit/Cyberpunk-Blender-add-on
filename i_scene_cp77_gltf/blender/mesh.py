@@ -2,27 +2,33 @@ from hashlib import blake2b
 
 import numpy as np
 
-from ..assetio.values import json_object
+from ..bartmoss.tangent_frame import (
+    corner_binormals,
+    corner_frame_groups,
+    repair_normals,
+    repair_tangents,
+    tangent_signs,
+    triangle_binormals,
+    welded_frames,
+)
+from ..core.log import get_logger
+from .custom_normals import CUSTOM_NORMAL_PRECISION, corner_normals
 from .identity import authored_material_name
+from .mesh_appearances import appearance_material_names
+from .mesh_validation import loop_vertex_indices
+from .morphs import mesh_corner_frame
 
+_LOG = get_logger(__name__)
 _UV_EPSILON = 1.0e-12
-SOURCE_SHADING_SIGNATURE_KEY = "cp77_source_shading_signature"
-
-SOURCE_NORMAL_ATTRIBUTE = ".cp77_source_normal"
-SOURCE_TANGENT_ATTRIBUTE = ".cp77_source_tangent"
-SOURCE_TANGENT_SIGN_ATTRIBUTE = ".cp77_source_tangent_sign"
+# Fingerprint of the geometry as imported, which tells an edited mesh from an untouched one.
 SOURCE_GEOMETRY_SIGNATURE_KEY = "cp77_source_geometry_signature"
-SOURCE_TANGENT_FRAME_SIGNATURE_KEY = "cp77_source_tangent_frame_signature"
-SOURCE_MESH_EXTRAS_KEY = "cp77_direct_mesh_extras"
 SOURCE_SKIN_EXTRAS_KEY = "cp77_direct_skin_extras"
 SOURCE_SKIN_BINDING_KEY = "cp77_direct_mesh_skin_binding"
-MESH_SOURCE_REST_SNAPSHOT_KEY = "cp77_direct_mesh_source_rest_json"
 SOURCE_VERTEX_INDEX_ATTRIBUTE = ".cp77_source_vertex_index"
 SOURCE_VERTEX_SIGNATURE_KEY = "cp77_source_vertex_signature"
-# Shading tangent-frame attributes the importer writes and the material graphs read.
+# The tangent sign the export writes, which the material graphs shade with.
 TANGENT_SIGN_ATTRIBUTE = "CP77_TangentSign"
 TANGENT_SIGN_VALID_ATTRIBUTE = "CP77_TangentSignValid"
-SOURCE_FRAME_VALID_ATTRIBUTE = "CP77_SourceFrameValid"
 # Set on a Geometry Nodes group that only previews the mesh in Blender; exporters drop modifiers using it.
 PREVIEW_ONLY_FLAG = "cp77_preview_only"
 
@@ -56,15 +62,6 @@ def source_vertex_indices(mesh, current_geometry_signature):
     return values if np.all(values >= 0) else None
 
 
-def shading_signature(mesh):
-    normals = getattr(mesh, "corner_normals", None)
-    if normals is None or not len(mesh.loops) or len(normals) != len(mesh.loops):
-        return ""
-    values = np.empty(len(normals) * 3, dtype=np.float32)
-    normals.foreach_get("vector", values)
-    return mesh_signature(b"CP77Shading", values)
-
-
 def is_mesh(value):
     return value is not None and getattr(value, "type", None) == "MESH"
 
@@ -76,6 +73,18 @@ def is_preview_only_modifier(modifier):
         and group is not None
         and bool(group.get(PREVIEW_ONLY_FLAG))
     )
+
+
+def move_before_armature(obj, modifier):
+    """Move a modifier ahead of the object's first Armature modifier, so it works on the rest shape"""
+    modifiers = obj.modifiers
+    armature = next(
+        (index for index, item in enumerate(modifiers) if item.type == "ARMATURE"),
+        None,
+    )
+    current = modifiers.find(modifier.name)
+    if armature is not None and current > armature:
+        modifiers.move(current, armature)
 
 
 def _vertex_xy(mesh):
@@ -171,22 +180,6 @@ def _geometry_signature_arrays(mesh):
     return positions, loop_vertices, polygon_starts, polygon_totals
 
 
-def geometry_and_tangent_frame_signatures(mesh, *, uv_name="UVMap"):
-    arrays = _geometry_signature_arrays(mesh)
-    if arrays is None:
-        return "", ""
-
-    geometry = mesh_signature(b"CP77Geometry", *arrays)
-    uv_layer = mesh.uv_layers.get(uv_name) if getattr(mesh, "uv_layers", None) else None
-    if uv_layer is None:
-        return geometry, ""
-
-    uv = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-    uv_layer.uv.foreach_get("vector", uv)
-    tangent = mesh_signature(b"CP77TangentFrame", *arrays, uv)
-    return geometry, tangent
-
-
 def geometry_signature(mesh):
     arrays = _geometry_signature_arrays(mesh)
     if arrays is None:
@@ -195,17 +188,24 @@ def geometry_signature(mesh):
 
 
 def export_material_names(obj) -> list[str]:
-    """The material names a mesh export writes for the object"""
-    source_names = json_object(obj.get(SOURCE_MESH_EXTRAS_KEY)).get("materialNames")
-    if isinstance(source_names, list):
-        return [str(value) for value in source_names]
-    explicit = obj.get("cp77_material_name")
-    if isinstance(explicit, str) and explicit:
-        return [explicit]
+    """The material the object shows in each of its mesh appearances, else the one its faces use"""
+    mesh = obj.data
+    slot_index = mesh.polygons[0].material_index if len(mesh.polygons) else 0
+    listed = (
+        appearance_material_names(obj, slot_index)
+        if len(getattr(mesh, "cp77_appearance_materials", ()))
+        else []
+    )
+    if listed:
+        return listed
+    if slot_index < len(obj.material_slots):
+        materials = [obj.material_slots[slot_index].material]
+    else:
+        materials = []
     return [
-        authored_material_name(slot.material)
-        for slot in obj.material_slots
-        if slot.material is not None
+        authored_material_name(material)
+        for material in materials
+        if material is not None
     ]
 
 
@@ -285,6 +285,67 @@ def export_signature(obj, *, mesh_cache=None):
     )
 
 
+def engine_corner_frame(mesh, uv_name, *, label=""):
+    """Unit corner normals and tangents along the surface, every corner given one, with the tangent sign the engine packs"""
+    vertex_count, loop_count = len(mesh.vertices), len(mesh.loops)
+    loop_vertices = loop_vertex_indices(mesh)
+    normals, tangents, signs = corner_normals(mesh), None, None
+    if uv_name and mesh.uv_layers.get(uv_name) is not None:
+        try:
+            normals, tangents, signs = mesh_corner_frame(mesh, uv_name)
+        except (RuntimeError, TypeError) as error:
+            _LOG.warning(
+                "%r: Blender computed no tangents (%s), so they are built from the normals",
+                mesh.name,
+                error,
+            )
+    normals, rebuilt_normals = repair_normals(normals, loop_vertices, vertex_count)
+    tangents, rebuilt_tangents = repair_tangents(
+        tangents, normals, loop_vertices, vertex_count
+    )
+    binormals = np.zeros((loop_count, 3), dtype=np.float64)
+    if signs is not None:
+        mesh.calc_loop_triangles()
+        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("loops", triangles)
+        triangles = triangles.reshape(-1, 3)
+        positions = np.empty(vertex_count * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", positions)
+        uvs = np.empty(loop_count * 2, dtype=np.float32)
+        mesh.uv_layers[uv_name].uv.foreach_get("vector", uvs)
+        binormals = corner_binormals(
+            triangle_binormals(
+                positions.reshape(-1, 3)[loop_vertices[triangles]],
+                uvs.reshape(-1, 2)[triangles],
+            ),
+            triangles,
+            loop_count,
+        )
+    fallback = signs if signs is not None else np.ones(loop_count, dtype=np.float32)
+    signs = tangent_signs(
+        normals, tangents, binormals, loop_vertices, vertex_count, fallback
+    )
+    # Blender returns a vertex's one custom normal on its corners only to within its precision, and MikkTSpace gives
+    # corners whose normals differ tangents of their own: corners of one vertex that agree share one frame, as the game
+    # stores a vertex, and are signed for the frame they share.
+    groups = corner_frame_groups(
+        loop_vertices, normals, signs, CUSTOM_NORMAL_PRECISION
+    )
+    normals, tangents = welded_frames(groups, normals, tangents)
+    signs = tangent_signs(
+        normals, tangents, binormals, loop_vertices, vertex_count, fallback
+    )
+    if label and (rebuilt_normals or rebuilt_tangents):
+        _LOG.warning(
+            "%r: %d corners without a normal and %d without a tangent took them from their vertex's other corners "
+            "or their normal",
+            label,
+            rebuilt_normals,
+            rebuilt_tangents,
+        )
+    return normals.astype(np.float32), tangents.astype(np.float32), signs
+
+
 def refresh_tangent_sign_attributes(
     mesh,
     *,
@@ -292,26 +353,17 @@ def refresh_tangent_sign_attributes(
     sign_name=TANGENT_SIGN_ATTRIBUTE,
     valid_name=TANGENT_SIGN_VALID_ATTRIBUTE,
 ):
+    """Store the tangent sign the export writes on each corner, for the material graphs"""
     attributes = getattr(mesh, "attributes", None)
     uv_layers = getattr(mesh, "uv_layers", None)
-    if attributes is None or uv_layers is None:
+    if (
+        attributes is None
+        or uv_layers is None
+        or uv_layers.get(uv_name) is None
+        or not len(mesh.loops)
+    ):
         return False
-
-    uv_layer = uv_layers.get(uv_name)
-    if uv_layer is None or not len(mesh.loops) or not hasattr(mesh, "calc_tangents"):
-        return False
-
-    try:
-        mesh.calc_tangents(uvmap=uv_name)
-    except (RuntimeError, TypeError):
-        return False
-    try:
-        signs = np.empty(len(mesh.loops), dtype=np.float32)
-        mesh.loops.foreach_get("bitangent_sign", signs)
-    finally:
-        free_tangents = getattr(mesh, "free_tangents", None)
-        if free_tangents is not None:
-            free_tangents()
+    _normals, _tangents, signs = engine_corner_frame(mesh, uv_name)
 
     for name in (sign_name, valid_name):
         existing = attributes.get(name)

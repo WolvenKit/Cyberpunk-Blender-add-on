@@ -55,10 +55,6 @@ def get_rig_dir():
     return os.path.join(_RESOURCES_DIR, "rigs")
 
 
-def get_bundled_script_dir():
-    return os.path.join(_RESOURCES_DIR, "scripts")
-
-
 def get_workspace_dir():
     return os.path.join(_RESOURCES_DIR, "workspaces")
 

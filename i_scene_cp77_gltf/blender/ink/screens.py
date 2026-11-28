@@ -18,6 +18,7 @@ from ...ink.domain.writeback import edits_from_json
 from ...ink.services.export import edited_document
 from ...ink.services.library import LoadedLibrary, load_library
 from ...ink.services.scene import render_library
+from ..entity.records import component_name_of
 from ..identity import rna_identity
 from ..naming import fit_id_name
 from ..transactions import track_created_datablock
@@ -238,7 +239,7 @@ def clone(source, target, copy_map) -> bool:
     copy.name = fit_id_name(target.name, "_UIRenderTexture")
     bound = json_array(source.get("cp77_ink_bound_materials"))
     names = rebind_copies(
-        copy_map, str(source.get("componentName", "") or ""), set(bound), copy
+        copy_map, component_name_of(source), set(bound), copy
     )
     target["cp77_ink_bound_materials"] = json_text(list(names))
     register(

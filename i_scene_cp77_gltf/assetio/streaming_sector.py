@@ -559,12 +559,17 @@ def entry_global_node_id(entry: Mapping) -> int:
     return coerce_int(nested_dict(entry, "globalNodeId").get("hash"), 0)
 
 
+# Global ids with their upper 40 bits clear belong to dynamic entities.
+_DYNAMIC_ID_MASK = 0xFFFFFFFFFF000000
+
+
 def copied_global_node_id(entry: Mapping, sector_path: str, occurrence: int) -> int:
-    """The global node id of the occurrence-th copy of the node entry places"""
+    """The global node id of the occurrence-th copy of the node entry places, outside the dynamic range"""
     original = entry_global_node_id(entry)
     if not original:
         return 0
-    return fnv1a64(f"{sector_path}|{original}|{occurrence}") or 1
+    value = fnv1a64(f"{sector_path}|{original}|{occurrence}")
+    return value if value & _DYNAMIC_ID_MASK else value | 1 << 24
 
 
 def plain_node_data(node_type: str, data: Mapping) -> dict:

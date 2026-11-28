@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -89,9 +90,18 @@ def fixed_point_value(value: Any, default: float = 0.0) -> float:
     return coerce_float(value, default, unwrap=False, finite=False)
 
 
+_FIXED_POINT_LIMIT = 2**31 - 1
+
+
 def fixed_point_bits(value: float) -> int:
-    """The FixedPoint Bits of a coordinate"""
-    return int(round(float(value) * FIXED_POINT_SCALE))
+    """The FixedPoint Bits of a coordinate, rounded half away from zero as the engine rounds"""
+    scaled = float(value) * FIXED_POINT_SCALE
+    bits = int(math.copysign(math.floor(abs(scaled) + 0.5), scaled))
+    if abs(bits) > _FIXED_POINT_LIMIT:
+        raise ValueError(
+            f"A coordinate of {value} m is past the 16384 m a fixed-point coordinate holds"
+        )
+    return bits
 
 
 def world_transform_entry(position, orientation) -> dict:

@@ -68,6 +68,22 @@ def windows_long_path(path):
     return "\\\\?\\" + value
 
 
+# Windows file calls refuse a plain path from this length: 260 with its null, less room for a folder's 8.3 entry.
+_PLAIN_PATH_LIMIT = 248
+
+
+def accessible_path(path, extra=0):
+    """path in the form Windows file calls take, extended once it is too long for a plain path even extra longer"""
+    value = os.fspath(path)
+    if os.name != "nt" or value.startswith("\\\\?\\"):
+        return value
+    return (
+        windows_long_path(value)
+        if len(ntpath.abspath(value)) + extra >= _PLAIN_PATH_LIMIT
+        else value
+    )
+
+
 def is_windows_absolute(path):
     value = strip_windows_extended_prefix(path)
     return bool(_WINDOWS_DRIVE.match(value) or value.startswith("\\\\"))
@@ -186,6 +202,15 @@ def confined_join(root, path, *, resolve_links=False):
     if not inside:
         raise ValueError(f"{path} leaves {root}")
     return candidate
+
+
+# ArchiveXL hashes a depot path only up to this many characters.
+ARCHIVE_XL_PATH_LIMIT = 216
+
+
+def archive_xl_path_too_long(depot_path) -> bool:
+    """Whether ArchiveXL would hash only part of depot_path"""
+    return len(normalize_depot_path(depot_path)) > ARCHIVE_XL_PATH_LIMIT
 
 
 @lru_cache(maxsize=262144)

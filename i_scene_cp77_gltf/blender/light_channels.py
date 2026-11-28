@@ -22,6 +22,7 @@ from ..entity.domain.light_channel_semantics import (
     effective_component_light_channel,
     mapped_light_channel,
 )
+from .entity.records import component_enabled_of, entity_depot_path, entity_record
 from .naming import fit_id_name
 from .transactions import track_created_datablock
 
@@ -252,7 +253,7 @@ def _receiver_class_mask(scope_collection, obj):
     if isinstance(scope_explicit, (int, float)):
         return int(scope_explicit) & (LC_CHARACTER | LC_PLAYER)
 
-    path = depot_path_key(scope_collection.get("depotPath", ""))
+    path = depot_path_key(entity_depot_path(scope_collection))
     mask = 0
     if "/characters/" in f"/{path}/":
         mask |= LC_CHARACTER
@@ -330,7 +331,7 @@ def _stored_record(obj, node, binding, rig_key):
         "authored_mask": int(authored),
         "unknown": list(unknown),
         "component": _component_volume(obj),
-        "enabled": bool(obj.get("cp77_component_enabled", True)),
+        "enabled": component_enabled_of(obj),
         "bounds": _vectors(_world_bounds(obj)),
         "matrix": _vectors(obj.matrix_world),
         "triangles": None
@@ -700,6 +701,35 @@ def relink_light(light, scope_collection):
     _assign_receiver_collection(light, target, children_of((light,)))
 
 
+def entity_own_objects(entity) -> tuple:
+    """The objects of an entity collection that none of its appearances hold: its .ent's own components"""
+    held = {
+        obj
+        for member in entity_record(entity).members
+        if member.collection is not None
+        for obj in member.collection.all_objects
+    }
+    return tuple(obj for obj in entity.all_objects if obj not in held)
+
+
+def relink_entity_lights(entity, appearance):
+    """Link the entity's own lights over the receivers of appearance, which now shows; None when none of them links"""
+    own = entity_own_objects(entity)
+    if not any(
+        obj.type == "LIGHT"
+        and getattr(obj.light_linking, "receiver_collection", None) is not None
+        for obj in own
+    ):
+        return None
+    # The appearance's own lights relink with them: a rebuild replaces every link the scope made.
+    return rebuild_light_channel_links(
+        appearance,
+        objects=(*appearance.all_objects, *own),
+        record_collections=(appearance, entity),
+        mode="ENTITY",
+    )
+
+
 def rebuild_light_channel_links(
     scope_collection, *, objects=None, record_collections=(), mode="ENTITY"
 ):
@@ -709,7 +739,7 @@ def rebuild_light_channel_links(
         obj
         for obj in scoped
         if is_light_channel_volume(obj)
-        and bool(obj.get("cp77_component_enabled", True))
+        and component_enabled_of(obj)
     )
     lights = tuple(
         obj

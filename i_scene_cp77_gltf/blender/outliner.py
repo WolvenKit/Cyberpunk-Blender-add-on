@@ -6,7 +6,7 @@ from functools import cmp_to_key
 import bpy
 
 from ..core.log import FILE_ONLY, get_logger
-from ..gltf.submesh import lod_from_name, submesh_name
+from ..gltf.submesh import is_doubled, lod_from_name, submesh_name
 from .naming import fit_id_name
 
 _LOG = get_logger(__name__)
@@ -207,7 +207,12 @@ def name_submeshes(context, objects):
     named = {obj.as_pointer() for obj in order}
     changes = []
     for index, obj in enumerate(order):
-        wanted = submesh_name(index, lod_from_name(obj.name))
+        wanted = submesh_name(
+            index,
+            lod_from_name(obj.name),
+            doubled=is_doubled(obj.name),
+            count=len(order),
+        )
         if obj.name == wanted:
             continue
         holder = bpy.data.objects.get(wanted)
@@ -231,6 +236,20 @@ def name_submeshes(context, objects):
             obj.name = old
         return ()
     return tuple((old, obj.name) for obj, old, _new in changes if obj.name != old)
+
+
+def restore_submesh_names(renamed):
+    """Give the objects name_submeshes renamed their old names back"""
+    changed = [
+        (obj, old)
+        for old, new in renamed
+        if (obj := bpy.data.objects.get(new)) is not None
+    ]
+    # The names are freed first, as one object may want back the name another took.
+    for obj, old in changed:
+        obj.name = fit_id_name(f"CP77_Rename_{old}")
+    for obj, old in changed:
+        obj.name = old
 
 
 def renamed_submeshes_note(renamed, purpose):

@@ -4,7 +4,12 @@ from pathlib import Path
 
 from .catalog import normalize_extensions
 from .index import IndexPolicy, build_asset_index, export_candidates
-from .paths import is_local_absolute, normalize_depot_path, normalize_local_path
+from .paths import (
+    accessible_path,
+    is_local_absolute,
+    normalize_depot_path,
+    normalize_local_path,
+)
 from .resources import get_multilayer_defaults_dir
 
 
@@ -35,7 +40,11 @@ def resolve_mirrored_export(reference, root, extensions):
         return ""
     value = os.fspath(reference)
     if is_local_absolute(value):
-        return normalize_local_path(value) if os.path.isfile(value) else ""
+        return (
+            normalize_local_path(value)
+            if os.path.isfile(accessible_path(value))
+            else ""
+        )
     requested = normalize_extensions(extensions)
     if not requested:
         raise ValueError("extensions are required for mirrored resolution")
@@ -52,7 +61,7 @@ def resolve_mirrored_export(reference, root, extensions):
         if not relative or relative == ".." or relative.startswith("../"):
             continue
         rooted = os.path.join(root_value, *relative.split("/"))
-        if os.path.isfile(rooted):
+        if os.path.isfile(accessible_path(rooted)):
             resolved = normalize_local_path(rooted)
             break
     if cache is not None:
@@ -67,7 +76,9 @@ def resolve_asset_path(
         return ""
     value = os.fspath(reference)
     supplied_roots = tuple(root for root in roots if root)
-    if (not supplied_roots or is_local_absolute(value)) and os.path.isfile(value):
+    if (not supplied_roots or is_local_absolute(value)) and os.path.isfile(
+        accessible_path(value)
+    ):
         return normalize_local_path(value)
     requested = normalize_extensions(extensions)
     if not requested:
@@ -85,7 +96,7 @@ def resolve_asset_path(
     if supplied_roots:
         return ""
     parent = os.path.dirname(value)
-    if not parent or not os.path.isdir(parent):
+    if not parent or not os.path.isdir(accessible_path(parent)):
         return ""
     snapshot = build_asset_index(parent, requested, policy=policy)
     return snapshot.resolve_any(value, requested, warn=warn) or ""

@@ -2,115 +2,194 @@ from __future__ import annotations
 
 import json
 
+import bpy
+
 from ..assetio.values import json_object
+from ..gltf.submesh import submesh_index_for_object
+from .identity import authored_material_name
 
 _STASH = "cp77_stashed_appearances"
-# An import that brings several appearances as collections, an entity's say, tags each with its group and name.
-APPEARANCE_GROUP_KEY = "cp77_appearance_group"
-APPEARANCE_NAME_KEY = "cp77_display_appearance_name"
-APPEARANCE_DEFAULT_KEY = "cp77_appearance_default"
+# The mesh appearance a mesh collection shows, under the game's own field name, and the one it was imported showing.
+MESH_APPEARANCE_KEY = "meshAppearance"
+_ORIGINAL_MESH_APPEARANCE_KEY = "cp77_original_mesh_appearance"
+# On a mesh collection imported without materials: its appearances are listed but none is built until Build Materials.
+MATERIALS_NOT_BUILT_KEY = "cp77_materials_not_built"
 _STASH_MATERIAL = "cp77_stashed_appearance_material_"
 _STASH_ORIGINAL = "cp77_stashed_appearance_original_"
+# Builds the material a table row names but doesn't hold yet: (collection, mesh object, row) -> Material or None.
+_BUILDERS = []
+# How often the Mesh panel changed each mesh collection's appearances this session, by its session id: the Entity
+# panel's views compare it with the count they were made at.
+_EDITS: dict[int, int] = {}
 
 
-def appearance_index(scene, name, *, create=True):
-    """The index of the scene's appearance called name, added at the end when create allows, or -1"""
-    for index, appearance in enumerate(scene.cp77_mesh_appearances):
-        if appearance.name == name:
-            return index
-    if not create:
-        return -1
-    scene.cp77_mesh_appearances.add().name = name
-    return len(scene.cp77_mesh_appearances) - 1
+def set_material_builder(builder) -> None:
+    """The importer's builder of an appearance's game material, used the first time an appearance shows"""
+    _BUILDERS[:] = [builder] if builder is not None else []
 
 
-def add_appearance(scene, base="appearance"):
-    """The index of a new appearance named base, numbered when the name is taken"""
-    names = {appearance.name for appearance in scene.cp77_mesh_appearances}
-    name, number = base, 1
-    while name in names:
-        name = f"{base}_{number}"
-        number += 1
-    return appearance_index(scene, name)
+def note_mesh_appearance_edit(collection) -> None:
+    """Count a change the Mesh panel made to a mesh collection's appearances"""
+    if collection is not None:
+        _EDITS[collection.session_uid] = _EDITS.get(collection.session_uid, 0) + 1
 
 
-def _uses(item, index):
-    return any(entry.index == index for entry in item.appearances)
+def mesh_appearance_edits(collection) -> int:
+    """How many changes the Mesh panel made to a mesh collection's appearances this session"""
+    return _EDITS.get(collection.session_uid, 0) if collection is not None else 0
 
 
-def _drop(item, index):
-    for position, entry in enumerate(item.appearances):
-        if entry.index == index:
-            item.appearances.remove(position)
-            return
-
-
-def _drop_from_slot(mesh, slot_index, index, keep):
-    for item in mesh.cp77_appearance_materials:
-        if item.slot_index == slot_index and item.as_pointer() != keep.as_pointer():
-            _drop(item, index)
-
-
-def add_row_appearance(mesh, row, index):
-    """Make row of mesh's appearance materials the material its slot shows in appearance index"""
-    item = mesh.cp77_appearance_materials[row]
-    _drop_from_slot(mesh, item.slot_index, index, item)
-    if not _uses(item, index):
-        item.appearances.add().index = index
-
-
-def set_use_appearance(use, index):
-    """Point an appearance entry at appearance index, taking that appearance from the slot's other materials"""
-    mesh = use.id_data
-    for item in mesh.cp77_appearance_materials:
-        if any(entry.as_pointer() == use.as_pointer() for entry in item.appearances):
-            _drop_from_slot(mesh, item.slot_index, index, item)
-            break
-    use.index = index
-
-
-def slot_material_for(mesh, slot_index, index):
-    """The material mesh's slot slot_index shows in appearance index, or None when it has none there"""
-    for item in mesh.cp77_appearance_materials:
-        if item.slot_index == slot_index and _uses(item, index):
-            return item.material
-    return None
-
-
-def record_slot_material(mesh, slot_index, material, index):
-    """Make material the one mesh's slot slot_index shows in appearance index"""
-    entries = mesh.cp77_appearance_materials
-    for item in entries:
-        if item.slot_index == slot_index and item.material != material:
-            _drop(item, index)
-    for position in reversed(range(len(entries))):
-        if not entries[position].appearances:
-            entries.remove(position)
-    item = next(
+def mesh_collection(obj):
+    """The collection that is obj's mesh: the one holding it with meshPath or sourcePath, else its own collection"""
+    if obj is None:
+        return None
+    collections = [
+        collection
+        for collection in obj.users_collection
+        if collection.name in bpy.data.collections
+    ]
+    return next(
         (
-            item
-            for item in entries
-            if item.slot_index == slot_index and item.material == material
+            collection
+            for collection in collections
+            if "meshPath" in collection or "sourcePath" in collection
+        ),
+        collections[0] if collections else None,
+    )
+
+
+def mesh_objects(collection) -> tuple:
+    """The submeshes of a mesh collection"""
+    if collection is None:
+        return ()
+    return tuple(
+        obj
+        for obj in collection.all_objects
+        if obj.type == "MESH" and obj.data is not None
+    )
+
+
+def _row(mesh, slot_index, appearance):
+    return next(
+        (
+            row
+            for row in mesh.cp77_appearance_materials
+            if row.slot_index == slot_index and row.appearance == appearance
         ),
         None,
     )
-    if item is None:
-        item = entries.add()
-        item.slot_index = slot_index
-        item.material = material
-    if not _uses(item, index):
-        item.appearances.add().index = index
 
 
-def store_original_materials(obj):
-    """Remember the object's slot materials as its originals, the first time only"""
-    mesh = obj.data
-    if len(mesh.cp77_appearance_defaults):
+def mesh_appearance_names(collection) -> tuple[str, ...]:
+    """The appearances of a mesh collection's submesh tables, in the order they were recorded"""
+    names = {}
+    for obj in mesh_objects(collection):
+        for row in obj.data.cp77_appearance_materials:
+            names.setdefault(row.appearance)
+    return tuple(names)
+
+
+def shown_appearance(collection) -> str:
+    """The appearance a mesh collection shows"""
+    return str(collection.get(MESH_APPEARANCE_KEY, "")) if collection is not None else ""
+
+
+def record_slot_material(mesh, slot_index, appearance, material_name, material=None):
+    """Make the material named material_name, built or not, the one mesh's slot shows in appearance"""
+    row = _row(mesh, slot_index, appearance)
+    if row is None:
+        row = mesh.cp77_appearance_materials.add()
+        row.slot_index = slot_index
+        row.appearance = appearance
+    row.material_name = material_name
+    row.material = material
+
+
+def record_glb_material_names(mesh, material_names) -> None:
+    """The materials a GLB names for a submesh, one per appearance, before a Material.json names the appearances"""
+    rows = mesh.cp77_appearance_materials
+    if len(rows):
+        for index, name in enumerate(material_names):
+            record_slot_material(
+                mesh, 0, "default" if index == 0 else f"appearance_{index}", str(name)
+            )
         return
-    for slot_index, slot in enumerate(obj.material_slots):
-        default = mesh.cp77_appearance_defaults.add()
-        default.slot_index = slot_index
-        default.material = slot.material
+    # A new mesh's table is empty, so each row is added without looking for one.
+    for index, name in enumerate(material_names):
+        row = rows.add()
+        row.appearance = "default" if index == 0 else f"appearance_{index}"
+        row.material_name = str(name)
+
+
+def record_json_appearances(objects, json_apps) -> None:
+    """Fill each submesh's table from a Material.json's appearances, the materials built when first shown"""
+    if not json_apps:
+        return
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        index = submesh_index_for_object(obj)
+        own = str(obj.get("cp77_material_name", ""))
+        rows = obj.data.cp77_appearance_materials
+        for position in reversed(range(len(rows))):
+            if rows[position].slot_index == 0 and rows[position].material is None:
+                rows.remove(position)
+        for appearance, materials in json_apps.items():
+            if _row(obj.data, 0, appearance) is not None:
+                continue
+            name = (
+                str(materials[index])
+                if index is not None and index < len(materials or ())
+                else own
+            )
+            record_slot_material(obj.data, 0, appearance, name)
+
+
+def json_appearances(collection) -> dict[str, list[str]]:
+    """The Material.json appearances a mesh collection's tables hold: each appearance's materials by submesh index"""
+    found = {}
+    for obj in mesh_objects(collection):
+        index = submesh_index_for_object(obj)
+        if index is None:
+            continue
+        for row in obj.data.cp77_appearance_materials:
+            if row.slot_index != 0:
+                continue
+            materials = found.setdefault(row.appearance, [])
+            while len(materials) <= index:
+                materials.append("")
+            materials[index] = row.material_name
+    return found
+
+
+def appearance_material_names(obj, slot_index=0) -> list[str]:
+    """The game material slot slot_index of obj shows in each appearance of its mesh, in the table's order"""
+    found = {}
+    for row in obj.data.cp77_appearance_materials:
+        if row.slot_index == slot_index and row.appearance not in found:
+            found[row.appearance] = (
+                authored_material_name(row.material)
+                if row.material is not None
+                else row.material_name
+            )
+    return list(found.values())
+
+
+def store_original_materials(collection) -> None:
+    """Remember the appearance a mesh collection shows and its submeshes' slot materials as originals, once"""
+    if (
+        MESH_APPEARANCE_KEY in collection
+        and _ORIGINAL_MESH_APPEARANCE_KEY not in collection
+    ):
+        collection[_ORIGINAL_MESH_APPEARANCE_KEY] = collection[MESH_APPEARANCE_KEY]
+    for obj in mesh_objects(collection):
+        mesh = obj.data
+        if len(mesh.cp77_appearance_defaults):
+            continue
+        for slot_index, slot in enumerate(obj.material_slots):
+            default = mesh.cp77_appearance_defaults.add()
+            default.slot_index = slot_index
+            default.material = slot.material
 
 
 def _original_material(mesh, slot_index):
@@ -120,123 +199,103 @@ def _original_material(mesh, slot_index):
     return None, False
 
 
-def _appearance_objects(scene):
-    return [
-        obj
-        for obj in scene.objects
-        if obj.type == "MESH"
-        and obj.data is not None
-        and (
-            len(obj.data.cp77_appearance_materials)
-            or len(obj.data.cp77_appearance_defaults)
-        )
-    ]
+def _show_material(obj, slot_index, material) -> None:
+    """Show material in obj's slot alone: copies sharing obj's mesh data keep theirs"""
+    slot = obj.material_slots[slot_index]
+    if slot.link != "OBJECT":
+        slot.link = "OBJECT"
+    if slot.material != material:
+        slot.material = material
 
 
-def _show_collection(collection, shown):
-    if collection.hide_viewport == shown:
-        collection.hide_viewport = not shown
-    if collection.hide_render == shown:
-        collection.hide_render = not shown
+def materials_built(collection) -> bool:
+    """Whether a mesh collection's appearances build their materials when shown: not one imported without them"""
+    return collection is not None and not collection.get(MATERIALS_NOT_BUILT_KEY, False)
 
 
-def _appearance_collection_groups(scene):
-    groups = {}
-    for collection in scene.collection.children_recursive:
-        group = collection.get(APPEARANCE_GROUP_KEY)
-        if group:
-            groups.setdefault(str(group), []).append(collection)
-    return groups.values()
-
-
-def record_collection_appearances(scene, group, collections, default):
-    """List each of an import's appearance collections among the scene's appearances by its name, showing only default"""
-    for collection in collections:
-        appearance_index(scene, str(collection.get(APPEARANCE_NAME_KEY, "")))
-        collection[APPEARANCE_GROUP_KEY] = str(group)
-        collection[APPEARANCE_DEFAULT_KEY] = collection == default
-        _show_collection(collection, collection == default)
-
-
-def display_appearance(scene, index):
-    """Show appearance index on every mesh and appearance collection in the scene, leaving ones without it as they are"""
-    name = scene.cp77_mesh_appearances[index].name
-    for collections in _appearance_collection_groups(scene):
-        if any(
-            collection.get(APPEARANCE_NAME_KEY) == name for collection in collections
-        ):
-            for collection in collections:
-                _show_collection(
-                    collection, collection.get(APPEARANCE_NAME_KEY) == name
-                )
-    for obj in _appearance_objects(scene):
+def show_mesh_appearance(collection, name: str) -> None:
+    """Show appearance name on a mesh collection's submeshes, building a material the first time it shows"""
+    store_original_materials(collection)
+    build = bool(_BUILDERS) and materials_built(collection)
+    for obj in mesh_objects(collection):
         mesh = obj.data
-        for slot_index, slot in enumerate(obj.material_slots):
-            material = slot_material_for(mesh, slot_index, index)
-            if material is None:
-                material, known = _original_material(mesh, slot_index)
-                if not known:
-                    continue
-            if slot.material != material:
-                slot.material = material
+        for slot_index in range(len(obj.material_slots)):
+            row = _row(mesh, slot_index, name)
+            if row is None:
+                continue
+            if row.material is None and build:
+                row.material = _BUILDERS[0](collection, obj, row)
+            if row.material is not None:
+                _show_material(obj, slot_index, row.material)
+    collection[MESH_APPEARANCE_KEY] = name
 
 
-def assign_to_appearance(objects, index):
-    """Record the mesh objects' current slot materials as appearance index"""
-    for obj in objects:
-        if obj.type != "MESH" or obj.data is None:
-            continue
-        store_original_materials(obj)
+def build_materials(collection) -> tuple[str, ...]:
+    """Build the materials of the appearance an unbuilt mesh collection shows; the submeshes left without one"""
+    # From then on its appearances build when shown, as on a mesh imported with materials.
+    name = shown_appearance(collection) or next(iter(mesh_appearance_names(collection)), "default")
+    if MATERIALS_NOT_BUILT_KEY in collection:
+        del collection[MATERIALS_NOT_BUILT_KEY]
+    for obj in mesh_objects(collection):
+        # An import without materials leaves no slot for the material to show in.
+        if not obj.material_slots and _row(obj.data, 0, name) is not None:
+            obj.data.materials.append(None)
+    show_mesh_appearance(collection, name)
+    return tuple(
+        obj.name
+        for obj in mesh_objects(collection)
+        if (row := _row(obj.data, 0, name)) is None or row.material is None
+    )
+
+
+def assign_mesh_appearance(collection, name: str) -> None:
+    """Record the submeshes' current slot materials as appearance name, which the collection then shows"""
+    store_original_materials(collection)
+    for obj in mesh_objects(collection):
         for slot_index, slot in enumerate(obj.material_slots):
             if slot.material is not None:
-                record_slot_material(obj.data, slot_index, slot.material, index)
+                record_slot_material(
+                    obj.data, slot_index, name, slot.material.name, slot.material
+                )
+    collection[MESH_APPEARANCE_KEY] = name
 
 
-def reset_to_original(scene):
-    """Give every mesh in the scene back the materials it had before any appearance was shown, and every import its default appearance"""
-    for collections in _appearance_collection_groups(scene):
-        for collection in collections:
-            _show_collection(collection, bool(collection.get(APPEARANCE_DEFAULT_KEY)))
-    for obj in _appearance_objects(scene):
-        mesh = obj.data
-        for slot_index, slot in enumerate(obj.material_slots):
-            material, known = _original_material(mesh, slot_index)
-            if known and slot.material != material:
-                slot.material = material
+def remove_mesh_appearance(collection, name: str) -> None:
+    """Remove appearance name from the collection's submesh tables"""
+    for obj in mesh_objects(collection):
+        rows = obj.data.cp77_appearance_materials
+        for position in reversed(range(len(rows))):
+            if rows[position].appearance == name:
+                rows.remove(position)
 
 
-def remove_appearance(scene, meshes, index):
-    """Remove appearance index from the scene and from meshes, renumbering the ones after it"""
-    scene.cp77_mesh_appearances.remove(index)
-    for mesh in meshes:
-        entries = mesh.cp77_appearance_materials
-        for position in reversed(range(len(entries))):
-            item = entries[position]
-            _drop(item, index)
-            for entry in item.appearances:
-                if entry.index > index:
-                    entry.index -= 1
-            if not item.appearances:
-                entries.remove(position)
+def reset_mesh_appearance(collection) -> None:
+    """Give a mesh collection back the appearance and materials it was imported with"""
+    for obj in mesh_objects(collection):
+        for slot_index in range(len(obj.material_slots)):
+            material, known = _original_material(obj.data, slot_index)
+            if known:
+                _show_material(obj, slot_index, material)
+    if _ORIGINAL_MESH_APPEARANCE_KEY in collection:
+        collection[MESH_APPEARANCE_KEY] = collection[_ORIGINAL_MESH_APPEARANCE_KEY]
 
 
 def stash_appearance_materials(mesh, holder):
-    """Move mesh's appearance materials and originals onto the custom properties of the data-block holder"""
+    """Move mesh's appearance table and originals onto the custom properties of the data-block holder"""
     rows = mesh.cp77_appearance_materials
     defaults = mesh.cp77_appearance_defaults
     holder[_STASH] = json.dumps(
         {
             "materials": [
-                [item.slot_index, [use.index for use in item.appearances]]
-                for item in rows
+                [row.slot_index, row.appearance, row.material_name] for row in rows
             ],
             "originals": [default.slot_index for default in defaults],
         },
         separators=(",", ":"),
     )
-    for position, item in enumerate(rows):
-        if item.material is not None:
-            holder[f"{_STASH_MATERIAL}{position}"] = item.material
+    for position, row in enumerate(rows):
+        if row.material is not None:
+            holder[f"{_STASH_MATERIAL}{position}"] = row.material
     for position, default in enumerate(defaults):
         if default.material is not None:
             holder[f"{_STASH_ORIGINAL}{position}"] = default.material
@@ -245,18 +304,22 @@ def stash_appearance_materials(mesh, holder):
 
 
 def restore_appearance_materials(mesh, holder):
-    """Give mesh the appearance materials and originals stash_appearance_materials put on holder, and no others"""
+    """Give mesh the appearance table and originals stash_appearance_materials put on holder, and no others"""
     rows = mesh.cp77_appearance_materials
     defaults = mesh.cp77_appearance_defaults
     rows.clear()
     defaults.clear()
     stash = json_object(holder.get(_STASH))
-    for position, (slot_index, indices) in enumerate(stash.get("materials", ())):
-        item = rows.add()
-        item.slot_index = slot_index
-        item.material = holder.get(f"{_STASH_MATERIAL}{position}")
-        for index in indices:
-            item.appearances.add().index = index
+    for position, (slot_index, appearance, material_name) in enumerate(
+        stash.get("materials", ())
+    ):
+        record_slot_material(
+            mesh,
+            slot_index,
+            appearance,
+            material_name,
+            holder.get(f"{_STASH_MATERIAL}{position}"),
+        )
     for position, slot_index in enumerate(stash.get("originals", ())):
         default = defaults.add()
         default.slot_index = slot_index

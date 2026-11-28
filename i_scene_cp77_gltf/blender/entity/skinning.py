@@ -5,7 +5,9 @@ from mathutils import Matrix
 
 from ...animation.domain.rig.naming import merged_bone_name
 from ...assetio.values import cname_value
+from ..armature_bones import bind_matrix, store_mesh_bind_corrections
 from ..collections import preserve_world_parent
+from ..mesh_appearances import mesh_collection
 from .transforms import (
     rig_json_bone_matrix_array,
     rig_json_model_space_matrices,
@@ -189,8 +191,27 @@ def _rename_vertex_groups_to_meta(obj, rig):
             group.name = target_name
 
 
-def bind_skinned_objects_to_rig(objects, rig, *, bind_materials):
-    """Retarget copied skinned meshes to the completed MetaRig"""
+def _keep_source_binds(obj, source, rig, attachment, collection):
+    """Record the binds obj was skinned with against the rig bones its groups move to, in the rig's frame"""
+    frame = np.eye(4) if attachment is None else np.asarray(attachment, dtype=np.float64)
+    binds = []
+    for group in obj.vertex_groups:
+        source_bone = source.data.bones.get(group.name)
+        target = rig.data.bones.get(group.name) or rig.data.bones.get(
+            merged_bone_name(group.name)
+        )
+        if source_bone is not None and target is not None:
+            binds.append((target, frame @ bind_matrix(source_bone)))
+    store_mesh_bind_corrections(
+        collection if collection is not None else mesh_collection(obj), binds
+    )
+
+
+def bind_skinned_objects_to_rig(
+    objects, rig, *, bind_materials, attachment=None, collection=None
+):
+    """Retarget copied skinned meshes to the completed MetaRig, drawn off their component by the skin attachment"""
+    # collection: the objects' mesh collection, which keeps their bind corrections; else each object's is looked up.
     if rig is None:
         return 0, 0
 
@@ -224,6 +245,7 @@ def bind_skinned_objects_to_rig(objects, rig, *, bind_materials):
                 continue
 
             source_armatures.add(source_armature)
+            _keep_source_binds(obj, source_armature, rig, attachment, collection)
             _rename_vertex_groups_to_meta(obj, rig)
             modifier.object = rig
             redirected_modifiers += 1

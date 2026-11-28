@@ -4,12 +4,18 @@ from contextlib import contextmanager
 
 import numpy as np
 
-from ..core.log import get_logger
+from ..core.log import FILE_ONLY, get_logger
+from .mesh_validation import loop_vertex_indices
 
 _LOG = get_logger(__name__)
 CUSTOM_NORMAL_ATTRIBUTE = "custom_normal"
 _CARRIED_NORMAL_ATTRIBUTE = "cp77_carried_normal"
+_SHARP_EDGE_ATTRIBUTE = "sharp_edge"
 _NORMAL_EPSILON = 1.0e-12
+# Blender stores a custom normal within 0.81 degrees of its own smooth normal as the smooth normal.
+_KEPT_COSINE = float(np.cos(np.radians(1.0)))
+# Blender returns one custom normal on a vertex's corners only to within this, so corners this close hold one normal.
+CUSTOM_NORMAL_PRECISION = float(np.cos(np.radians(0.81)))
 
 
 def _normalized_values(normals, expected_count: int, label: str):
@@ -44,6 +50,68 @@ def _normalized_values(normals, expected_count: int, label: str):
     return np.ascontiguousarray(values, dtype=np.float32)
 
 
+def _flat_face_corners(mesh):
+    """Which corners belong to faces without area"""
+    areas = np.empty(len(mesh.polygons), dtype=np.float32)
+    mesh.polygons.foreach_get("area", areas)
+    totals = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("loop_total", totals)
+    return np.repeat(areas <= _NORMAL_EPSILON, totals)
+
+
+def _mark_sharp(mesh, edge_mask) -> None:
+    attribute = mesh.attributes.get(_SHARP_EDGE_ATTRIBUTE)
+    if attribute is None:
+        attribute = mesh.attributes.new(_SHARP_EDGE_ATTRIBUTE, "BOOLEAN", "EDGE")
+    flags = np.zeros(len(mesh.edges), dtype=bool)
+    attribute.data.foreach_get("value", flags)
+    attribute.data.foreach_set("value", flags | edge_mask)
+
+
+def _store(mesh, values, domain) -> None:
+    if domain == "POINT":
+        mesh.normals_split_custom_set_from_vertices(values)
+    else:
+        mesh.normals_split_custom_set(values)
+
+
+def _lost_corners(mesh, values, domain, loop_vertices):
+    """Corners whose stored normal isn't the one asked for"""
+    wanted = values[loop_vertices] if domain == "POINT" else values
+    return np.einsum("ij,ij->i", corner_normals(mesh), wanted) < _KEPT_COSINE
+
+
+def _store_where_blender_can(mesh, values, domain, label) -> None:
+    """Store custom normals, splitting off with sharp edges the zero-area faces and the fans Blender can't hold them on"""
+    flat = _flat_face_corners(mesh)
+    loop_edges = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get("edge_index", loop_edges)
+    if np.any(flat):
+        mask = np.zeros(len(mesh.edges), dtype=bool)
+        mask[loop_edges[flat]] = True
+        _mark_sharp(mesh, mask)
+    _store(mesh, values, domain)
+    loop_vertices = loop_vertex_indices(mesh)
+    lost = _lost_corners(mesh, values, domain, loop_vertices) & ~flat
+    if np.any(lost):
+        edge_vertices = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", edge_vertices)
+        vertices = np.unique(loop_vertices[lost])
+        _mark_sharp(mesh, np.isin(edge_vertices.reshape(-1, 2), vertices).any(axis=1))
+        _store(mesh, values, domain)
+        lost = _lost_corners(mesh, values, domain, loop_vertices)
+    lost_flat = int(np.count_nonzero(lost & flat))
+    lost_shown = int(np.count_nonzero(lost & ~flat))
+    if lost_flat or lost_shown:
+        _LOG.info(
+            "%s: Blender keeps no custom normal on %d corners of faces without area and %d other corners",
+            label,
+            lost_flat,
+            lost_shown,
+            extra=FILE_ONLY,
+        )
+
+
 def _set_custom_normals(
     mesh, normals, *, domain: str, expected_count: int, label: str
 ) -> bool:
@@ -62,10 +130,7 @@ def _set_custom_normals(
             attributes.remove(stale)
 
     try:
-        if domain == "POINT":
-            mesh.normals_split_custom_set_from_vertices(values)
-        else:
-            mesh.normals_split_custom_set(values)
+        _store_where_blender_can(mesh, values, domain, label)
     except (AttributeError, RuntimeError, TypeError, ValueError) as error:
         _LOG.warning(
             "Unable to set custom normals for %s: %s", label, error, exc_info=True

@@ -16,8 +16,17 @@ def _event_marker_state(action):
     return result
 
 
-def generated_event_marker_keys(action):
-    return frozenset(_event_marker_state(action))
+def user_markers(action):
+    """The name and frame of each pose marker the event list did not generate"""
+    pending = _event_marker_state(action)
+    result = []
+    for marker in action.pose_markers:
+        key = (str(marker.name), int(marker.frame))
+        if key in pending:
+            pending.remove(key)
+        else:
+            result.append(key)
+    return result
 
 
 def sync_markers_from_events(action):

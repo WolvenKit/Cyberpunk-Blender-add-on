@@ -11,13 +11,11 @@ from dataclasses import dataclass
 
 from ..core.log import debug_exception, get_logger
 from .json_style import JsonStyle, styled_dumps
-from .paths import windows_long_path
+from .paths import accessible_path
 
 _LOG = get_logger(__name__)
 
-# Windows file calls stop at 259 characters unless the path is in the extended-length form. The staged and backup
-# files sit beside their target, named after it, at most this many characters longer.
-_WINDOWS_PATH_LIMIT = 259
+# The staged and backup files sit beside their target, named after it, at most this many characters longer.
 _SIBLING_NAME_EXTRA = len("..") + 32 + len(".bak")
 
 
@@ -45,11 +43,10 @@ class AtomicRecoveryError(RuntimeError):
 
 
 def _working_path(filepath: str) -> str:
-    """filepath made absolute, in the extended-length form when it needs it"""
-    path = os.path.abspath(os.fspath(filepath))
-    if len(path) + _SIBLING_NAME_EXTRA > _WINDOWS_PATH_LIMIT:
-        return windows_long_path(path)
-    return path
+    """filepath made absolute, in the extended-length form when it or its sibling files need it"""
+    return accessible_path(
+        os.path.abspath(os.fspath(filepath)), extra=_SIBLING_NAME_EXTRA
+    )
 
 
 def _stage_bytes(filepath: str, payload: bytes) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 import bpy
 
@@ -18,6 +19,7 @@ from ..animation.domain.rig.assembly import (
     apply_metarig_user_edit,
     decode_metarig_part_ledger,
     normalized_part_path,
+    part_path_key,
     resolve_metarig_part_ledger,
 )
 from ..animation.domain.rig.masks import (
@@ -38,6 +40,18 @@ from ..animation.domain.rig.metadata import (
 from ..assetio.cache import store_bounded
 from ..assetio.paths import local_path_key
 from ..assetio.values import json_array
+from ..entity.model.records import RigPart
+from .armature_bones import resolve_data_bone
+from .entity.records import (
+    appearance_record,
+    entity_for_rig,
+    entity_record,
+    quiet_records,
+    rig_parts,
+    write_rig_parts,
+)
+from .identity import rna_identity
+from .transactions import track_mutation
 
 _STORED_DOCUMENT_LIMIT = 8
 _STORED_DOCUMENTS = {}
@@ -49,7 +63,7 @@ def store_rig_part_rotation_ms(
     armature[RIG_PART_ROTATION_MS_KEY] = encode_rig_part_rotation_ms(rotation_ms)
 
 
-def load_rig_part_rotation_ms(armature) -> dict[str, list[str]]:
+def _stored_part_rotation_ms(armature) -> dict[str, list[str]]:
     return decode_rig_part_rotation_ms(
         armature.get(RIG_PART_ROTATION_MS_KEY) if armature is not None else None
     )
@@ -59,14 +73,65 @@ def store_rig_part_masks(armature, masks: Mapping[str, Mapping[str, float]]) -> 
     armature[RIG_PART_MASKS_KEY] = encode_rig_part_masks(masks)
 
 
-def load_rig_part_masks(armature) -> dict[str, dict[str, float]]:
+def _stored_part_masks(armature) -> dict[str, dict[str, float]]:
     return decode_rig_part_masks(
         armature.get(RIG_PART_MASKS_KEY) if armature is not None else None
     )
 
 
+def _imported_weights(armature, stored: Mapping[str, float]) -> dict[str, float]:
+    weights = {}
+    for name, weight in stored.items():
+        bone = resolve_data_bone(armature, name)
+        if bone is not None:
+            weights.setdefault(str(bone.name), weight)
+    return weights
+
+
+def rig_part_masks(armature) -> dict[str, dict[str, float]]:
+    """Each part's bone weights by bone name, the bones of its bone collection"""
+    collections = armature.data.collections_all
+    result = {}
+    for part, stored in _stored_part_masks(armature).items():
+        weights = _imported_weights(armature, stored)
+        collection = collections.get(part)
+        # The imported weights stand while the collection holds the bones they move; once it holds others, each keeps
+        # its imported weight and a bone new to the part gets 1.0. A part without a collection keeps its import.
+        if collection is not None:
+            held = {str(bone.name) for bone in collection.bones}
+            if held != {name for name, weight in weights.items() if weight > 0}:
+                weights = {
+                    bone.name: weights.get(bone.name, 0.0) or 1.0
+                    for bone in armature.data.bones
+                    if bone.name in held
+                }
+        result[part] = weights
+    return result
+
+
+def rig_part_rotation_ms(armature) -> dict[str, list[str]]:
+    """Each part's model-space rotation bones by bone name, from the bones' maskRotMS flags"""
+    # One flag per bone can't say which parts list it: a part keeps its imported bones whose flag is still on, and a
+    # bone flagged since import joins every part that moves it. The game needs each listed bone inside the part.
+    masks = rig_part_masks(armature)
+    imported = {
+        part: set(_imported_weights(armature, dict.fromkeys(names, 1.0)))
+        for part, names in _stored_part_rotation_ms(armature).items()
+    }
+    flagged = {str(bone.name) for bone in armature.pose.bones if bone.get("maskRotMS")}
+    added = flagged.difference(*imported.values())
+    result = {}
+    for part, weights in masks.items():
+        moved = {name for name, weight in weights.items() if weight > 0}
+        listed = (imported.get(part, set()) & flagged | added & moved) & set(weights)
+        result[part] = [
+            bone.name for bone in armature.data.bones if bone.name in listed
+        ]
+    return result
+
+
 def rig_part_mask_names(armature) -> tuple[str, ...]:
-    return tuple(load_rig_part_masks(armature))
+    return tuple(_stored_part_masks(armature))
 
 
 def source_rig_paths(armature) -> tuple[str, ...]:
@@ -169,6 +234,57 @@ def metarig_part_ledger(armature) -> tuple[dict, ...]:
     )
 
 
+def _record_entity_part_edit(entity, operation, *, old_path, new_path) -> None:
+    """File an entity armature's part edit: an addition with the shown appearance, the rest with the part's owner"""
+    record = entity_record(entity)
+    appearance = appearance_record(record.shown)
+    owners = tuple(owner for owner in (record, appearance) if owner is not None)
+
+    def snapshot():
+        return [(owner, rig_parts(owner)) for owner in owners]
+
+    previous = snapshot()
+
+    def restore():
+        with quiet_records():
+            for owner, parts in previous:
+                write_rig_parts(owner, parts)
+
+    track_mutation(
+        ("entity-rig-parts", rna_identity(entity)), restore, label="MetaRig part edit"
+    )
+    with quiet_records():
+        if operation == "ADD":
+            target = appearance or record
+            write_rig_parts(
+                target,
+                (*rig_parts(target), RigPart("", "", new_path, "", added=True)),
+            )
+            return
+        key = part_path_key(old_path)
+        for owner in owners:
+            parts = list(rig_parts(owner))
+            index = next(
+                (
+                    index
+                    for index, part in enumerate(parts)
+                    if not part.removed and part_path_key(part.path) == key
+                ),
+                None,
+            )
+            if index is None:
+                continue
+            part = parts[index]
+            if operation == "REPLACE":
+                parts[index] = replace(part, path=new_path)
+            elif part.added:
+                del parts[index]
+            else:
+                parts[index] = replace(part, removed=True)
+            write_rig_parts(owner, parts)
+            return
+
+
 def record_metarig_user_edit(
     target,
     operation,
@@ -178,7 +294,13 @@ def record_metarig_user_edit(
     new_path="",
     user_addition=False,
 ) -> None:
-    """Record a user ADD, REPLACE or REMOVE so effective_metarig_part_ledger reproduces it"""
+    """Record a user ADD, REPLACE or REMOVE so the armature's ledger reproduces it: on an entity's records, else on the armature"""
+    entity = entity_for_rig(target)
+    if entity is not None:
+        _record_entity_part_edit(
+            entity, operation, old_path=old_path, new_path=new_path
+        )
+        return
     edits = apply_metarig_user_edit(
         metarig_user_edits(target),
         operation,

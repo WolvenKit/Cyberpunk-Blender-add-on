@@ -8,6 +8,13 @@ from ...animation.domain.rig.naming import merged_bone_name
 from ...assetio.paths import depot_path
 from ...assetio.values import cname_value, resolve_handle_reference
 from ...core.log import get_logger, log_once
+from ...entity.domain.document import (
+    DEFAULT_SLOT_OWNERS,
+    binding_disabled,
+    binding_target,
+    entry_bone,
+    slot_lookup,
+)
 from ...entity.domain.entity_data import build_component_lookup, component_name
 from ..red_transforms import transform_matrix
 
@@ -35,16 +42,6 @@ def clear_transform_caches():
     _RIG_BONE_MATRIX_ARRAY_CACHE.clear()
     _RIG_BONE_SOURCE_CACHE.clear()
     _SKINNING_BIND_NAME_CACHE.clear()
-
-
-def build_slot_lookup(vehicle_slots):
-    lookup = {}
-    for slot in vehicle_slots or []:
-        name = cname_value(slot.get("slotName"))
-        if name:
-            # Preserve the first slot registered under each name.
-            lookup.setdefault(name, slot)
-    return lookup
 
 
 def build_rig_bone_index(rig_j):
@@ -329,7 +326,7 @@ def build_slot_component_lookups(components):
         slots = component.get("slots") if type(component) is dict else None
         name = component_name(component)
         if name and isinstance(slots, list):
-            lookups[name] = build_slot_lookup(slots)
+            lookups[name] = slot_lookup(slots)
     return lookups
 
 
@@ -408,8 +405,7 @@ class EntityTransformResolver:
             binding = resolve_handle_data(
                 component, self.parent_transform_lookup, "parentTransform"
             )
-            # Disabled bindings resolve the component at the entity root.
-            if type(binding) is dict and binding.get("enabled", 1) == 0:
+            if type(binding) is dict and binding_disabled(binding):
                 binding = None
             self.binding_cache[key] = binding
         return binding
@@ -520,7 +516,7 @@ class EntityTransformResolver:
                 None,
             )
         else:
-            source_bone_name = cname_value(slot.get("boneName"), slot_name)
+            source_bone_name = entry_bone(slot, slot_name)
             bone_name = merged_bone_name(source_bone_name)
             result = (
                 self.bone_matrix(source_bone_name, slot_owner) @ transform_matrix(slot),
@@ -553,20 +549,12 @@ class EntityTransformResolver:
         cached = self.binding_target_cache.get(bind_name)
         if cached is not None:
             return cached
-        if not bind_name or bind_name == "None":
-            target = "none"
-        elif bind_name in self.components_by_name:
-            target = "component"
-        elif bind_name == "deformation_rig":
-            target = "deformation_rig"
-        elif bind_name in ("vehicle_slots", "slots"):
-            target = "slot"
-        elif self._rig_json_for_bone(bind_name) is not None or armature_has_bone(
-            self.rig, merged_bone_name(bind_name)
-        ):
-            target = "bone"
-        else:
-            target = "unresolved"
+        target = binding_target(
+            bind_name,
+            self.components_by_name,
+            lambda name: self._rig_json_for_bone(name) is not None
+            or armature_has_bone(self.rig, merged_bone_name(name)),
+        )
         self.binding_target_cache[bind_name] = target
         return target
 
@@ -575,8 +563,8 @@ class EntityTransformResolver:
         if target_type == "none":
             return Matrix.Identity(4), bind_name, slot_name, "none", None
 
-        if target_type == "deformation_rig":
-            armature = self._rig_owner_armature("deformation_rig")
+        if target_type == "rig":
+            armature = self._rig_owner_armature(bind_name)
             matrix = (
                 armature.matrix_world.copy()
                 if armature is not None
@@ -594,7 +582,7 @@ class EntityTransformResolver:
                 self._attachment_armature(bind_name),
             )
 
-        if target_type == "slot":
+        if target_type == "slots":
             matrix, bone_name, resolved_slot, armature = self.resolve_slot_matrix(
                 bind_name, slot_name
             )
@@ -698,16 +686,16 @@ class EntityTransformResolver:
         if target_type in {"none", "unresolved"}:
             return self._root_attachment(component, target_type)
 
-        if target_type == "deformation_rig":
-            return self._rig_owner_armature("deformation_rig"), "", target_type
+        if target_type == "rig":
+            return self._rig_owner_armature(bind_name), "", "deformation_rig"
 
         if target_type == "bone":
             target_name = merged_bone_name(bind_name)
             return self._attachment_armature(target_name), target_name, target_type
 
-        if target_type == "slot":
+        if target_type == "slots":
             _, bone_name, _, armature = self.resolve_slot_matrix(bind_name, slot_name)
-            return armature, bone_name, target_type
+            return armature, bone_name, "slot"
 
         bound_component = self.components_by_name[bind_name]
         if slot_name and slot_name != "None":
@@ -757,7 +745,7 @@ class EntityTransformResolver:
 
     def _slot_lookup_for_owner(self, owner):
         lookup = self.slot_component_lookups.get(owner)
-        if not lookup and owner in ("vehicle_slots", "slots"):
+        if not lookup and owner in DEFAULT_SLOT_OWNERS:
             lookup = self.default_slot_lookup
         return lookup
 

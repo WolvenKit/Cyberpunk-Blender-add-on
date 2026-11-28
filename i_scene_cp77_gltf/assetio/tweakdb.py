@@ -4,7 +4,7 @@ import copy
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .files import read_bytes
 from .paths import depot_path_key, relative_local_path
@@ -31,6 +31,7 @@ class RecordDefinition:
     source: str
     source_kind: str
     type_name: str = ""
+    packages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +68,16 @@ LIST_TAGS = (
 # Marks an inline mapping read from an override file without $base: it describes a new record, not a change to
 # the one the field named before.
 FRESH_KEY = "$fresh"
-_ATTRIBUTE_KEYS = frozenset(("$base", "$type", FRESH_KEY))
+# The packages a .tweak file looks bases up in (its own, then those it uses), kept on its inline records.
+PACKAGES_KEY = "$packages"
+_ATTRIBUTE_KEYS = frozenset(("$base", "$type", FRESH_KEY, PACKAGES_KEY))
+# The package of the record schemas, whose records hold each record type's defaults.
+_SCHEMA_PACKAGE = "RTDB"
+_FIELD_OPERATIONS = {"+=": "append", "-=": "remove"}
+# TweakXL's typed scalars: t"Record", n"name", r"path", l"key", TweakDBID(..), CName(..), ResRef(..), LocKey(..).
+_TYPED_LITERAL = re.compile(
+    r'^(?:([tnrl])"(.*)"|(TweakDBID|CName|ResRef|LocKey)\((.*)\))$', re.DOTALL
+)
 
 
 def _list_tag(value):
@@ -136,8 +146,8 @@ def _tokenize_tweak(text):
                 raise TweakParseError(f"Unterminated string at line {start_line}")
             tokens.append(_Token("STRING", "".join(value), start_line))
             continue
-        if text.startswith("+=", index):
-            tokens.append(_Token("SYMBOL", "+=", line))
+        if text.startswith(("+=", "-="), index):
+            tokens.append(_Token("SYMBOL", text[index : index + 2], line))
             index += 2
             continue
         if character in "{}[]():;=,<>":
@@ -177,7 +187,7 @@ def _tokenize_tweak(text):
             if (
                 text.startswith("//", index)
                 or text.startswith("/*", index)
-                or text.startswith("+=", index)
+                or text.startswith(("+=", "-="), index)
             ):
                 break
             index += 1
@@ -193,6 +203,7 @@ class _TweakParser:
         self.index = 0
         self.source = source
         self.package = ""
+        self.using = []
 
     def parse(self):
         definitions = []
@@ -205,7 +216,11 @@ class _TweakParser:
                 self._skip_line(package_line)
                 continue
             if token.value == "using":
-                self._skip_line(self._take().line)
+                using_line = self._take().line
+                while not self._at_end() and self._peek().line == using_line:
+                    used = self._take()
+                    if used.kind == "IDENT":
+                        self.using.append(used.value)
                 continue
             if token.kind not in {"IDENT", "STRING"}:
                 self._take()
@@ -219,14 +234,14 @@ class _TweakParser:
                 continue
             fields = self._parse_body()
             self._accept(";")
-            record_id = self._qualify(name)
             definitions.append(
                 RecordDefinition(
-                    record_id,
-                    self._qualify(base) if base else "",
+                    self._qualify(name),
+                    base,
                     fields,
                     self.source,
                     "tweak",
+                    packages=self._packages(),
                 )
             )
         return definitions
@@ -237,7 +252,7 @@ class _TweakParser:
             prefix = []
             while not self._at_end() and self._peek().value not in {
                 "=",
-                "+=",
+                *_FIELD_OPERATIONS,
                 "}",
                 ";",
             }:
@@ -246,7 +261,7 @@ class _TweakParser:
                 continue
             if self._peek().value == "}":
                 break
-            if self._at_end() or self._peek().value not in {"=", "+="}:
+            if self._at_end() or self._peek().value not in {"=", *_FIELD_OPERATIONS}:
                 self._take()
                 continue
             operation = self._take().value
@@ -258,7 +273,9 @@ class _TweakParser:
             field_name = field_tokens[-1].value
             value = self._parse_value()
             fields[field_name] = (
-                FieldUpdate("append", value) if operation == "+=" else value
+                FieldUpdate(_FIELD_OPERATIONS[operation], value)
+                if operation in _FIELD_OPERATIONS
+                else value
             )
             self._accept(";")
             self._accept(",")
@@ -287,9 +304,10 @@ class _TweakParser:
             self._take()
             value = self._parse_body()
             if self._accept(":"):
-                type_name = self._take().value
-                value["$type"] = type_name
-                value["$base"] = self._qualify(type_name)
+                base = self._take().value
+                value["$type"] = base
+                value["$base"] = base
+                value[PACKAGES_KEY] = self._packages()
             return value
         token = self._take()
         if token.kind == "NUMBER":
@@ -315,6 +333,12 @@ class _TweakParser:
         if not value or "." in value or not self.package:
             return value
         return f"{self.package}.{value}"
+
+    def _packages(self):
+        """The packages this file's bases are looked up in: its own, then the ones it uses"""
+        return tuple(
+            dict.fromkeys(name for name in (self.package, *self.using) if name)
+        )
 
     def _skip_line(self, line):
         while not self._at_end() and self._peek().line == line:
@@ -376,7 +400,11 @@ def _strip_yaml_comment(value):
             elif not quote:
                 quote = character
             continue
-        if character == "#" and not quote:
+        if (
+            character == "#"
+            and not quote
+            and (index == 0 or value[index - 1].isspace())
+        ):
             return value[:index].rstrip()
     return value.rstrip()
 
@@ -520,7 +548,24 @@ class _InlineYamlParser:
             raise TweakParseError(f"Expected {value!r} in {self.text!r}")
 
 
+def _typed_literal(value):
+    """The value a TweakXL typed scalar wraps, LocKeys as LocKey#key, or None when value is not one"""
+    match = _TYPED_LITERAL.match(value)
+    if match is None:
+        return None
+    short, quoted, name, argument = match.groups()
+    inner = quoted if short else argument.strip()
+    if name and len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "\"'":
+        inner = inner[1:-1]
+    elif name == "ResRef" and inner.isdigit():
+        return int(inner)
+    return f"LocKey#{inner}" if short == "l" or name == "LocKey" else inner
+
+
 def _parse_plain_scalar(value):
+    literal = _typed_literal(value)
+    if literal is not None:
+        return literal
     lowered = value.casefold()
     if lowered in {"true", "false"}:
         return lowered == "true"
@@ -788,6 +833,7 @@ class TweakDatabase:
         self._definitions = {}
         self._pending_fields = []
         self._provisional_inline = {}
+        self._forward_bases = []
         self._cache = {}
         self.diagnostics = []
 
@@ -803,20 +849,19 @@ class TweakDatabase:
             record_id: list(names)
             for record_id, names in self._provisional_inline.items()
         }
+        other._forward_bases = list(self._forward_bases)
         other.diagnostics = list(self.diagnostics)
         return other
 
     def add_tweak_text(self, text, source="<memory>", *, override=False):
         for definition in parse_tweak_text(text, source):
             if override:
-                definition = RecordDefinition(
-                    definition.record_id,
-                    definition.base,
-                    _mark_fresh_fields(definition.fields),
-                    definition.source,
-                    "tweak-override",
-                    definition.type_name,
+                definition = replace(
+                    definition,
+                    fields=_mark_fresh_fields(definition.fields),
+                    source_kind="tweak-override",
                 )
+                self._note_forward_base(definition)
             self._add_definition(definition)
 
     def add_yaml_text(self, text, source="<memory>", *, override=False):
@@ -842,14 +887,15 @@ class TweakDatabase:
                 }
                 if override:
                     fields = _mark_fresh_fields(fields)
-                self._add_definition(
-                    RecordDefinition(
-                        key, str(base or ""), fields, source, kind, type_name
-                    )
+                definition = RecordDefinition(
+                    key, str(base or ""), fields, source, kind, type_name
                 )
+                if override:
+                    self._note_forward_base(definition)
+                self._add_definition(definition)
             else:
                 self._pending_fields.append(
-                    (key, _mark_fresh(value) if override else value, source)
+                    (key, _mark_fresh(value) if override else value, source, override)
                 )
         if override:
             self._flush_pending()
@@ -867,6 +913,13 @@ class TweakDatabase:
 
     def finalize(self):
         self._flush_pending()
+        for definition in self._forward_bases:
+            if self._lookup_base(definition.base, definition.packages) is not None:
+                self.diagnostics.append(
+                    f"{definition.record_id} from {definition.source} is based on {definition.base}, which a later "
+                    f"file defines; TweakXL skips {definition.record_id} in game"
+                )
+        self._forward_bases.clear()
 
     def adopt_compiled_inline_names(self, compiled):
         """Names the inline records of .tweak sources as the compiled game TweakDB does"""
@@ -904,16 +957,7 @@ class TweakDatabase:
                     )
                     for key, value in definition.fields.items()
                 }
-                rewritten.append(
-                    RecordDefinition(
-                        definition.record_id,
-                        definition.base,
-                        fields,
-                        definition.source,
-                        definition.source_kind,
-                        definition.type_name,
-                    )
-                )
+                rewritten.append(replace(definition, fields=fields))
             if not named:
                 continue
             for provisional in self._provisional_inline.pop(record_id, ()):
@@ -974,29 +1018,24 @@ class TweakDatabase:
 
     def base_record(self, record_id):
         """The record that record_id inherits from, or '' when it has none"""
-        base = ""
-        for definition in self._definitions.get(record_id) or ():
-            name = definition.base or (
-                definition.fields.get("$base")
-                if isinstance(definition.fields, dict)
-                else ""
-            )
-            if name:
-                base = self._lookup_id(name, record_id) or base
-        return base
+        definitions = self._definitions.get(record_id)
+        return (self._definition_base(definitions[0]) or "") if definitions else ""
 
     def _flush_pending(self):
-        for key, value, source in self._pending_fields:
+        for key, value, source, override in self._pending_fields:
+            suffix = "-override" if override else ""
             owner = self._field_owner(key)
             if owner:
                 field_path = key[len(owner) + 1 :]
                 fields = self._nested_field(field_path, value)
                 self._add_definition(
-                    RecordDefinition(owner, "", fields, source, "yaml-field")
+                    RecordDefinition(owner, "", fields, source, "yaml-field" + suffix)
                 )
                 continue
             if isinstance(value, dict):
-                self._add_definition(RecordDefinition(key, "", value, source, "yaml"))
+                self._add_definition(
+                    RecordDefinition(key, "", value, source, "yaml" + suffix)
+                )
             else:
                 self.diagnostics.append(
                     f"Unresolved field fragment {key} from {source}"
@@ -1027,24 +1066,47 @@ class TweakDatabase:
             raise KeyError(f"Tweak record not found: {record_id}")
         fields = {}
         sources = []
-        type_name = ""
         next_stack = (*stack, record_id)
-        for definition in definitions:
-            if definition.base:
-                base_id = self._lookup_id(definition.base, record_id)
-                if base_id is not None:
-                    base_record = self._resolve_record(base_id, next_stack)
-                    fields = copy.deepcopy(base_record.fields)
-                    sources.extend(base_record.sources)
-                else:
-                    self.diagnostics.append(
-                        f"Unresolved base {definition.base} for {record_id} from {definition.source}"
-                    )
-            fields = self._resolve_mapping(
-                fields, definition.fields, record_id, next_stack
+        # The first definition fixes a record's base; TweakXL never re-bases a record that a later file names again.
+        first = definitions[0]
+        base_id = self._definition_base(first)
+        if base_id is not None:
+            base_record = self._resolve_record(base_id, next_stack)
+            fields = copy.deepcopy(base_record.fields)
+            sources.extend(base_record.sources)
+        elif first.base:
+            self.diagnostics.append(
+                f"Unresolved base {first.base} for {record_id} from {first.source}"
             )
-            sources.append(definition.source)
-            type_name = definition.type_name or type_name
+        for definition in definitions[1:]:
+            if definition.base and self._definition_base(definition) != base_id:
+                self.diagnostics.append(
+                    f"{record_id}: the base {definition.base} from {definition.source} is ignored; a record keeps "
+                    "the base it was first defined with"
+                )
+        tweakxl = [definition for definition in definitions if _is_tweakxl(definition)]
+        for definition in definitions:
+            if not _is_tweakxl(definition):
+                fields = self._resolve_mapping(
+                    fields, definition.fields, record_id, next_stack
+                )
+        # TweakXL writes every file's assignments before any file's list changes.
+        for definition in tweakxl:
+            fields = self._resolve_mapping(
+                fields, _assignments(definition.fields), record_id, next_stack
+            )
+        changes = _list_changes(tweakxl)
+        if changes:
+            fields = self._resolve_mapping(fields, changes, record_id, next_stack)
+        sources.extend(definition.source for definition in definitions)
+        type_name = next(
+            (
+                definition.type_name
+                for definition in definitions
+                if definition.type_name
+            ),
+            "",
+        )
         result = ResolvedRecord(
             record_id, fields, tuple(dict.fromkeys(sources)), type_name
         )
@@ -1054,10 +1116,21 @@ class TweakDatabase:
     def _resolve_mapping(self, base, overlay, current, stack):
         result = copy.deepcopy(base) if isinstance(base, dict) else {}
         inline_base = overlay.get("$base") if isinstance(overlay, dict) else None
+        inline_type = overlay.get("$type") if isinstance(overlay, dict) else None
         if inline_base:
-            base_id = self._lookup_id(inline_base, current)
+            base_id = self._lookup_base(
+                inline_base, overlay.get(PACKAGES_KEY, ()), current
+            )
             if base_id is not None:
                 result = copy.deepcopy(self._resolve_record(base_id, stack).fields)
+        elif inline_type:
+            # An inline record with a type and no base is a new one holding its type's defaults.
+            schema = self._schema_id(inline_type)
+            result = (
+                copy.deepcopy(self._resolve_record(schema, stack).fields)
+                if schema is not None
+                else {}
+            )
         for key, value in overlay.items():
             if key in _ATTRIBUTE_KEYS:
                 continue
@@ -1067,15 +1140,7 @@ class TweakDatabase:
 
     def _resolve_value(self, existing, value, current, stack):
         if isinstance(value, FieldUpdate):
-            if value.operation != "append":
-                raise TweakParseError(f"Unsupported field operation: {value.operation}")
-            additions = value.value if isinstance(value.value, list) else [value.value]
-            return self._apply_list(
-                existing,
-                [TaggedValue("append", item) for item in additions],
-                current,
-                stack,
-            )
+            return self._apply_list(existing, _tagged(value), current, stack)
         if isinstance(value, dict):
             if value.get(FRESH_KEY):
                 return self._resolve_mapping({}, value, current, stack)
@@ -1118,11 +1183,10 @@ class TweakDatabase:
         result = list(existing) if isinstance(existing, (list, tuple)) else []
         if any(operation.operation == "remove-all" for operation in operations):
             result = []
-        removed = []
+        # Removals go first; a value removed at the same level can still be inserted, as TweakXL commits them.
         for operation in operations:
             if operation.operation == "remove":
                 item = resolved(operation)
-                removed.append(item)
                 if item in result:
                     result.remove(item)
 
@@ -1131,20 +1195,15 @@ class TweakDatabase:
             for operation in operations:
                 if operation.operation in single:
                     item = resolved(operation)
-                    if item in removed or (
-                        operation.operation in unique
-                        and (item in result or item in items)
+                    if operation.operation in unique and (
+                        item in result or item in items
                     ):
                         continue
                     items.append(item)
             for operation in operations:
                 if operation.operation in merged:
                     for item in self._list_flat(operation.value, current, stack):
-                        if (
-                            item not in result
-                            and item not in items
-                            and item not in removed
-                        ):
+                        if item not in result and item not in items:
                             items.append(item)
             return items
 
@@ -1186,6 +1245,51 @@ class TweakDatabase:
                 return candidate
         return None
 
+    def _lookup_base(self, name, packages=(), current=""):
+        """The record a base names, looked up as TweakXL does: a record type, the full name, then each package"""
+        name = str(name or "")
+        if not name:
+            return None
+        schema = self._schema_id(name)
+        if schema is not None:
+            return schema
+        found = self._lookup_id(name, current)
+        if found is not None:
+            return found
+        for package in packages:
+            candidate = f"{package}.{name}"
+            if candidate in self._definitions:
+                return candidate
+        return None
+
+    def _schema_id(self, type_name):
+        """The schema record holding a record type's defaults, or None when no source defines it"""
+        name = str(type_name or "")
+        if name.startswith("gamedata") and name.endswith("_Record"):
+            name = name[len("gamedata") : -len("_Record")]
+        if not name or "." in name:
+            return None
+        record_id = f"{_SCHEMA_PACKAGE}.{name}"
+        return record_id if record_id in self._definitions else None
+
+    def _definition_base(self, definition):
+        """The record a definition is based on: its base, else its type's schema record, or None"""
+        if definition.base:
+            return self._lookup_base(
+                definition.base, definition.packages, definition.record_id
+            )
+        schema = self._schema_id(definition.type_name)
+        return schema if schema != definition.record_id else None
+
+    def _note_forward_base(self, definition):
+        """Keeps a new TweakXL record whose base nothing read so far defines, to report if a later file does"""
+        if (
+            definition.base
+            and definition.record_id not in self._definitions
+            and self._lookup_base(definition.base, definition.packages) is None
+        ):
+            self._forward_bases.append(definition)
+
     def _add_definition(self, definition):
         self._definitions.setdefault(definition.record_id, []).append(definition)
         if definition.source_kind == "tweak":
@@ -1210,6 +1314,7 @@ class TweakDatabase:
                             definition.source,
                             "tweak-inline",
                             inline_type,
+                            tuple(value.get(PACKAGES_KEY, ())),
                         )
                     )
                     self._provisional_inline.setdefault(
@@ -1234,6 +1339,39 @@ class TweakDatabase:
         for segment in reversed(path.split(".")):
             result = {segment: result}
         return result
+
+
+def _is_tweakxl(definition):
+    """Whether a definition comes from a TweakXL file, which TweakXL applies over the game's records"""
+    return definition.source_kind.endswith("-override")
+
+
+def _tagged(update):
+    """A .tweak += or -= as the list changes it makes"""
+    items = update.value if isinstance(update.value, list) else [update.value]
+    return [TaggedValue(update.operation, item) for item in items]
+
+
+def _is_list_change(value):
+    return isinstance(value, FieldUpdate) or (
+        isinstance(value, list) and any(isinstance(item, TaggedValue) for item in value)
+    )
+
+
+def _assignments(fields):
+    return {key: value for key, value in fields.items() if not _is_list_change(value)}
+
+
+def _list_changes(definitions):
+    """Every list change the definitions make, per field in read order"""
+    changes = {}
+    for definition in definitions:
+        for key, value in definition.fields.items():
+            if isinstance(value, FieldUpdate):
+                changes.setdefault(key, []).extend(_tagged(value))
+            elif _is_list_change(value):
+                changes.setdefault(key, []).extend(value)
+    return changes
 
 
 def _mark_fresh(value):
@@ -1321,6 +1459,7 @@ def _rewrite_inline(
             source,
             "tweak-inline",
             str(value.get("$type", "") or ""),
+            tuple(value.get(PACKAGES_KEY, ())),
         )
     )
     return name

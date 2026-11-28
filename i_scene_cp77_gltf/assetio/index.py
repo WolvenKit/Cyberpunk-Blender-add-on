@@ -20,6 +20,7 @@ from .catalog import (
 from .paths import (
     DepotPath,
     LocalPath,
+    accessible_path,
     depot_path_key,
     is_local_absolute,
     local_path_key,
@@ -203,7 +204,7 @@ _validated_at = {}
 def _snapshot_is_current(snapshot):
     mtimes = snapshot.directory_mtimes
     if not mtimes:
-        return not os.path.isdir(snapshot.root.value)
+        return not os.path.isdir(accessible_path(snapshot.root.value))
     if len(mtimes) > _MAX_VALIDATED_DIRECTORIES:
         return True
     # One stamp per root and suffix set, holding the generation it checked: a rescan replaces it rather than adding one.
@@ -223,7 +224,7 @@ def _snapshot_is_current(snapshot):
         return True
     for folder, mtime in mtimes:
         try:
-            if os.stat(folder).st_mtime_ns != mtime:
+            if os.stat(accessible_path(folder)).st_mtime_ns != mtime:
                 return False
         except OSError:
             debug_exception(
@@ -249,9 +250,11 @@ def _path_filters(path_contains, suffixes):
 def build_asset_index(
     root, extensions, *, policy=IndexPolicy.REUSE, depth=None, path_contains=None
 ):
-    """The files under root with extensions"""
+    """The files under root with extensions, none when root is blank"""
     global _next_generation
-    root_identity = LocalPath.from_value(root)
+    root_identity = (
+        LocalPath.from_value(root) if os.fspath(root).strip() else LocalPath("")
+    )
     suffixes = normalize_extensions(extensions)
     policy = IndexPolicy(policy)
     depth = None if depth is None else max(0, int(depth))
@@ -351,11 +354,13 @@ def _scan_snapshot(root, suffixes, generation, depth=None, path_contains=()):
     depot_collision_paths = {suffix: {} for suffix in suffixes}
 
     directory_mtimes = []
-    if not os.path.isdir(root.value):
+    if not os.path.isdir(accessible_path(root.value)):
         _LOG.warning("Root directory not found: %s", root.value)
     else:
         try:
-            directory_mtimes.append((root.value, os.stat(root.value).st_mtime_ns))
+            directory_mtimes.append(
+                (root.value, os.stat(accessible_path(root.value)).st_mtime_ns)
+            )
         except OSError:
             debug_exception(
                 _LOG,
@@ -366,8 +371,10 @@ def _scan_snapshot(root, suffixes, generation, depth=None, path_contains=()):
         while stack:
             folder, relative_folder, level = stack.pop()
             try:
-                with os.scandir(folder) as entries:
+                # A long folder is read in the extended form, while the paths the index keeps stay plain.
+                with os.scandir(accessible_path(folder)) as entries:
                     for entry in entries:
+                        entry_path = os.path.join(folder, entry.name)
                         try:
                             if entry.is_dir(follow_symlinks=False):
                                 if entry.name.casefold() not in _SKIP_DIRS and (
@@ -379,11 +386,11 @@ def _scan_snapshot(root, suffixes, generation, depth=None, path_contains=()):
                                         else entry.name
                                     )
                                     stack.append(
-                                        (entry.path, child_relative, level + 1)
+                                        (entry_path, child_relative, level + 1)
                                     )
                                     directory_mtimes.append(
                                         (
-                                            entry.path,
+                                            entry_path,
                                             entry.stat(
                                                 follow_symlinks=False
                                             ).st_mtime_ns,
@@ -407,7 +414,7 @@ def _scan_snapshot(root, suffixes, generation, depth=None, path_contains=()):
                             needle = needles.get(suffix)
                             if needle and needle not in relative.casefold():
                                 continue
-                            path = os.path.normpath(entry.path)
+                            path = os.path.normpath(entry_path)
                             files_by_suffix[suffix].append(path)
                             _record_lookup(
                                 local_lookup[suffix],
@@ -422,7 +429,7 @@ def _scan_snapshot(root, suffixes, generation, depth=None, path_contains=()):
                                 path,
                             )
                         except (PermissionError, OSError):
-                            debug_exception(_LOG, "Could not access %s", entry.path)
+                            debug_exception(_LOG, "Could not access %s", entry_path)
             except (PermissionError, OSError) as error:
                 _LOG.warning(
                     "Could not scan directory %s: %s", folder, error, exc_info=True

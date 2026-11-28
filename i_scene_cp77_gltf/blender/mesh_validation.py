@@ -7,6 +7,7 @@ import numpy as np
 
 from ..bartmoss.arrays import float32_bit_keys, stable_unique_integer_rows
 from ..gltf.mesh_contract import MAX_SKIN_INFLUENCES, SKIN_WEIGHT_EPSILON
+from .shapekeys import has_garment_support
 
 VERT_LIMIT = 65535
 # The checks the Mesh Tools panel and the export dialogs start with, so Try Fix repairs what Fix does.
@@ -17,6 +18,7 @@ DEFAULT_CHECKS = {
     "check_missing_uv": True,
     "check_degenerate_faces": True,
     "check_degenerate_uvs": False,
+    "check_garment_support": True,
 }
 
 
@@ -30,6 +32,7 @@ class MeshValidationOptions:
     check_missing_uv: bool = False
     check_degenerate_faces: bool = False
     check_degenerate_uvs: bool = False
+    check_garment_support: bool = False
 
     try_fix: bool = False
 
@@ -40,6 +43,8 @@ class MeshValidationOptions:
 
 @dataclass(frozen=True, slots=True)
 class ValidationIssue:
+    """A problem a check found, which stops an export only when required"""
+
     issue_type: str
     message: str
     object_name: str
@@ -91,7 +96,8 @@ def predicted_export_vertex_count(mesh):
     for layer in getattr(mesh, "uv_layers", ()):
         values = np.empty(len(mesh.loops) * 2, dtype=np.float32)
         layer.uv.foreach_get("vector", values)
-        values = float32_bit_keys(values.reshape(-1, 2))
+        # The game stores some UVs at infinity.
+        values = float32_bit_keys(values.reshape(-1, 2), finite=False)
         columns.extend((values[:, 0], values[:, 1]))
 
     has_split_normals = getattr(mesh, "normals_domain", "CORNER") != "POINT"
@@ -391,8 +397,9 @@ def _optional_mesh_issues(mesh_object, is_skinned, options):
             issues.append(
                 ValidationIssue(
                     "degenerate_faces",
-                    f"'{mesh_object.name}' has {len(indices)} degenerate geometry faces.",
+                    f"'{mesh_object.name}' has {len(indices)} faces without area; they export as they are.",
                     mesh_object.name,
+                    required=False,
                     details=indices,
                 )
             )
@@ -408,8 +415,9 @@ def _optional_mesh_issues(mesh_object, is_skinned, options):
             issues.append(
                 ValidationIssue(
                     "degenerate_uvs",
-                    f"'{mesh_object.name}' has {len(indices)} UV-degenerate faces.",
+                    f"'{mesh_object.name}' has {len(indices)} faces without UV area; they export as they are.",
                     mesh_object.name,
+                    required=False,
                     details=indices,
                 )
             )
@@ -460,13 +468,32 @@ def _unused_bone_issues(meshes, options, stand_ins):
             issues.append(
                 ValidationIssue(
                     "unused_bones",
-                    f"Armature '{armature.name}' has {len(unused)} bones no mesh carries weight on: "
-                    f"{_named(unused)}.",
+                    f"Armature '{armature.name}' has {len(unused)} bones no mesh carries weight on, which the "
+                    f"export leaves out: {_named(unused)}.",
                     armature.name,
+                    required=False,
                     details=unused,
                 )
             )
     return issues
+
+
+def _garment_support_issues(meshes, options):
+    if not options.check_garment_support:
+        return []
+    missing = [obj.name for obj in meshes if not has_garment_support(obj)]
+    if not missing or len(missing) == len(meshes):
+        return []
+    return [
+        ValidationIssue(
+            "partial_garment_support",
+            f"WolvenKit keeps GarmentSupport only when every submesh has it, and {len(missing)} have none "
+            f"({_named(missing, 5)}); it will drop GarmentSupport for the whole mesh.",
+            missing[0],
+            required=False,
+            details=tuple(missing),
+        )
+    ]
 
 
 def collect_mesh_validation_issues(
@@ -481,6 +508,7 @@ def collect_mesh_validation_issues(
         issues.extend(_optional_mesh_issues(mesh_object, is_skinned, options))
     if is_skinned:
         issues.extend(_unused_bone_issues(meshes, options, stand_ins))
+    issues.extend(_garment_support_issues(meshes, options))
     return tuple(issues)
 
 
@@ -504,8 +532,6 @@ FIXABLE_ISSUES = frozenset(
         "unmatched_vertex_groups",
         "autofitter_shape_keys",
         "missing_uv",
-        "degenerate_faces",
-        "degenerate_uvs",
         "unweighted_vertices",
         "unused_bones",
         "unused_vertex_groups",

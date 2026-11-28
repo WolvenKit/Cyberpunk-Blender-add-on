@@ -12,6 +12,11 @@ from ..core.log import get_logger, log_once
 _LOG = get_logger(__name__)
 
 
+def json_int(text: str) -> int | float:
+    """A JSON integer, keeping WolvenKit's -0 as the negative zero float it stands for"""
+    return -0.0 if text == "-0" else int(text)
+
+
 def handle_data(value: Any) -> dict:
     if not isinstance(value, dict):
         return {}
@@ -200,7 +205,8 @@ def resolve_component_handle_data(component: dict, lookup, key: str) -> dict | N
     data = value.get("Data")
     if type(data) is dict:
         return data
-    handle = value.get("HandleId")
+    # A reference names the handle another copy of the component holds the data under.
+    handle = value.get("HandleId", value.get("HandleRefId"))
     resolved = lookup.get(handle) if lookup is not None and handle is not None else None
     if type(resolved) is dict and type(resolved.get("Data")) is dict:
         return resolved["Data"]
@@ -292,12 +298,14 @@ def float32_entry(value: float) -> int | float:
 
 
 def resource_path_entry(depot_path: str, flags: str = "Default") -> dict:
-    """The document form of a resource reference to depot_path"""
+    """The document form of a resource reference to depot_path, WolvenKit's empty reference for no path"""
+    # An empty string is a path to WolvenKit, one that hashes to something; no resource is the hash 0.
+    path = str(depot_path or "").strip()
     return {
         "DepotPath": {
             "$type": "ResourcePath",
-            "$storage": "string",
-            "$value": str(depot_path),
+            "$storage": "string" if path and path != "0" else "uint64",
+            "$value": path if path and path != "0" else "0",
         },
         "Flags": flags,
     }

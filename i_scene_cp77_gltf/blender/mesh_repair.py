@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
-import bmesh
 import bpy
 import numpy as np
 
@@ -40,6 +39,8 @@ class PreparedMeshValidation:
     fixes_applied: dict[str, list[str]]
     mesh_replacements: dict = field(default_factory=dict)
     armature_replacements: dict = field(default_factory=dict)
+    # Problems said but not stopping the export, such as faces without area.
+    advisories: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,41 +138,6 @@ def apply_autofitter_shape_keys(mesh_object, names):
     return applied
 
 
-# Edges shorter than this, and corners this close to the opposite edge, count as collapsed.
-DEGENERATE_DISTANCE = 1e-5
-
-
-def dissolve_faces(mesh, degenerate_faces, uv_degenerate_faces=()):
-    """Remove degenerate faces and return how many each step removed"""
-    if not degenerate_faces and not uv_degenerate_faces:
-        return 0, 0
-    bm = bmesh.new()
-    try:
-        bm.from_mesh(mesh)
-        bm.faces.ensure_lookup_table()
-        count = len(bm.faces)
-        degenerate = [
-            bm.faces[index] for index in degenerate_faces if 0 <= index < count
-        ]
-        uv_degenerate = [
-            bm.faces[index] for index in uv_degenerate_faces if 0 <= index < count
-        ]
-        if degenerate:
-            edges = list({edge for face in degenerate for edge in face.edges})
-            bmesh.ops.dissolve_degenerate(bm, dist=DEGENERATE_DISTANCE, edges=edges)
-        after_geometry = len(bm.faces)
-        uv_degenerate = [face for face in uv_degenerate if face.is_valid]
-        if uv_degenerate:
-            bmesh.ops.dissolve_faces(bm, faces=uv_degenerate, use_verts=True)
-        removed = (count - after_geometry, after_geometry - len(bm.faces))
-        if any(removed):
-            bm.to_mesh(mesh)
-            mesh.update(calc_edges=True, calc_edges_loose=True)
-        return removed
-    finally:
-        bm.free()
-
-
 def assign_unweighted_vertices(mesh_object, armature, indices):
     """Weight the vertices indices like their nearest weighted vertex, or fully to the armature's first bone when no vertex has bone weights"""
     if not indices:
@@ -246,9 +212,8 @@ def copy_armature_without_unused_bones(armature, unused_names):
 
         with preserved_context():
             safe_mode_switch("OBJECT")
-            result = bpy.ops.object.select_all(action="DESELECT")
-            if "FINISHED" not in result:
-                raise MeshValidationError("Blender cancelled object deselection")
+            for obj in bpy.context.view_layer.objects:
+                obj.select_set(False)
             temporary.hide_set(False)
             temporary.hide_viewport = False
             temporary.hide_select = False
@@ -256,22 +221,7 @@ def copy_armature_without_unused_bones(armature, unused_names):
             bpy.context.view_layer.objects.active = temporary
             safe_mode_switch("EDIT")
             edit_bones = temporary.data.edit_bones
-            matrices = {bone.name: bone.matrix.copy() for bone in edit_bones}
-            original_parent = {
-                bone.name: bone.parent.name if bone.parent is not None else None
-                for bone in armature.data.bones
-            }
-
-            for name in keep_names:
-                edit_bone = edit_bones.get(name)
-                if edit_bone is None:
-                    continue
-                parent_name = original_parent.get(name)
-                while parent_name is not None and parent_name not in keep_names:
-                    parent_name = original_parent.get(parent_name)
-                edit_bone.parent = edit_bones.get(parent_name) if parent_name else None
-                edit_bone.matrix = matrices[name]
-
+            # Removing a bone gives its children its parent and disconnects them; kept bones never move.
             for name in remove_names:
                 edit_bone = edit_bones.get(name)
                 if edit_bone is not None:
@@ -294,8 +244,6 @@ def copy_armature_without_unused_bones(armature, unused_names):
 def apply_mesh_issue_fixes(mesh_object, issues):
     fixes = []
     modifier = armature_modifier(mesh_object)
-    geometry_faces = set()
-    uv_faces = set()
     for issue in issues:
         if issue.issue_type == "unmatched_vertex_groups":
             count, weighted, normalized = remove_unmatched_vertex_groups(
@@ -324,10 +272,6 @@ def apply_mesh_issue_fixes(mesh_object, issues):
         elif issue.issue_type == "missing_uv":
             mesh_object.data.uv_layers.new(name="UVMap", do_init=True)
             fixes.append("Added a default UV layer")
-        elif issue.issue_type == "degenerate_faces":
-            geometry_faces.update(issue.details)
-        elif issue.issue_type == "degenerate_uvs":
-            uv_faces.update(issue.details)
         elif issue.issue_type == "unweighted_vertices":
             if modifier is None:
                 raise MeshValidationError(
@@ -342,16 +286,6 @@ def apply_mesh_issue_fixes(mesh_object, issues):
             fixes.append(
                 f"Removed {count} weakest bone influences from {len(issue.details)} vertices and normalized the rest"
             )
-
-    removed_geometry, removed_uv = dissolve_faces(
-        mesh_object.data,
-        sorted(geometry_faces),
-        sorted(uv_faces - geometry_faces),
-    )
-    if removed_geometry:
-        fixes.append(f"Dissolved {removed_geometry} geometry-degenerate faces")
-    if removed_uv:
-        fixes.append(f"Dissolved {removed_uv} UV-degenerate faces")
     return fixes
 
 
@@ -483,7 +417,9 @@ def prepare_mesh_validation_copies(
         meshes, is_skinned=is_skinned, options=options
     )
     fixable = tuple(issue for issue in issues if issue_fix_enabled(issue, options))
-    unfixable = tuple(issue for issue in issues if issue not in fixable)
+    unfixable = tuple(
+        issue for issue in issues if issue.required and issue not in fixable
+    )
     if require_valid and unfixable:
         raise MeshValidationError(
             format_validation_issues(
@@ -573,10 +509,11 @@ def prepare_mesh_validation_copies(
             mesh_replacements,
             armature_replacements,
         )
-        if require_valid and remaining:
+        blocking = tuple(issue for issue in remaining if issue.required)
+        if require_valid and blocking:
             raise MeshValidationError(
                 format_validation_issues(
-                    remaining,
+                    blocking,
                     heading="Temporary fixes did not satisfy mesh export validation:",
                 )
             )
@@ -591,6 +528,7 @@ def prepare_mesh_validation_copies(
             fixes_applied=fixes_applied,
             mesh_replacements=mesh_replacements,
             armature_replacements=armature_replacements,
+            advisories=tuple(issue for issue in remaining if not issue.required),
         )
     except Exception:
         cleanup_validation_temporaries(temp_objects, temp_armatures)
@@ -713,6 +651,14 @@ def _restore_committed_data_names(values, collection):
             )
 
 
+def _datablock_name(data):
+    """The name of data, or <deleted> once Blender has freed it"""
+    try:
+        return data.name
+    except ReferenceError:
+        return "<deleted>"
+
+
 def _remove_orphaned_data(values, collection, label):
     if collection is None:
         return ()
@@ -741,7 +687,7 @@ def _remove_orphaned_data(values, collection, label):
                 error,
                 exc_info=True,
             )
-            failures.append(f"{label} '{getattr(data, 'name', '<deleted>')}': {error}")
+            failures.append(f"{label} '{_datablock_name(data)}': {error}")
     if failures:
         _LOG.error("Orphan cleanup incomplete: %s", "; ".join(failures))
     return tuple(failures)
@@ -754,7 +700,7 @@ def cleanup_validation_temporaries(temp_objects, temp_armatures):
     armatures = getattr(bpy.data, "armatures", None)
 
     for obj in tuple(temp_objects):
-        object_name = getattr(obj, "name", "<deleted>")
+        object_name = _datablock_name(obj)
         try:
             if not obj or objects is None or objects.get(object_name) is not obj:
                 continue
@@ -785,7 +731,7 @@ def cleanup_validation_temporaries(temp_objects, temp_armatures):
             failures.append(f"mesh temporary '{object_name}': {error}")
 
     for armature in tuple(temp_armatures):
-        object_name = getattr(armature, "name", "<deleted>")
+        object_name = _datablock_name(armature)
         try:
             if (
                 not armature

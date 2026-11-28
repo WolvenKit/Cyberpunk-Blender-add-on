@@ -1,10 +1,71 @@
 from __future__ import annotations
 
-from ..animation.domain.rig.naming import bone_name_candidates
+import numpy as np
+
+from ..animation.domain.rig.naming import blender_bone_name, bone_name_candidates
+from ..bartmoss.matrix import flatten_matrix, placements_near
 from ..redSpace.contracts import (
     RIG_SPACE_CONTRACT_CURRENT,
     SUPPORTED_RIG_SPACE_CONTRACTS,
 )
+from .matrix import matrix_from_flat
+
+# A bone's rest against the game's bind in the bone's own frame, which head, tail and roll can't hold.
+BIND_CORRECTION_KEY = "cp77_bind_correction"
+# Larger differences are a different pose, not Blender's precision, and stay out of the correction.
+_BIND_CORRECTION_LIMIT = 1.0e-3
+# A mesh skinned to a shared rig keeps, per bone, how its own bind differs from the bone's rest; any pose.
+MESH_BIND_CORRECTIONS_KEY = "cp77_bind_corrections"
+_MESH_CORRECTION_FLOOR = 1.0e-6
+
+
+def store_bind_correction(bone, bind) -> None:
+    """Remember how far bone's rest falls short of the game's bind, the first time only"""
+    if BIND_CORRECTION_KEY in bone:
+        return
+    rest = np.asarray(bone.matrix_local, dtype=np.float64)
+    correction = np.linalg.solve(rest, np.asarray(bind, dtype=np.float64))
+    if np.max(np.abs(correction - np.eye(4))) <= _BIND_CORRECTION_LIMIT:
+        bone[BIND_CORRECTION_KEY] = flatten_matrix(correction).tolist()
+
+
+def same_bone_frame(left, right) -> bool:
+    """Whether two frames a bone gives differ by no more than Blender's precision for bones"""
+    return placements_near(left, right, epsilon=_BIND_CORRECTION_LIMIT)
+
+
+def bind_matrix(bone, correction=None) -> np.ndarray:
+    """The bind the export writes for bone, its current rest with a mesh's correction, else with its own"""
+    rest = np.asarray(bone.matrix_local, dtype=np.float64)
+    if correction is None:
+        correction = matrix_from_flat(bone.get(BIND_CORRECTION_KEY, ()))
+    return (
+        rest if correction is None else rest @ np.asarray(correction, dtype=np.float64)
+    )
+
+
+def store_mesh_bind_corrections(collection, binds) -> None:
+    """Remember on a mesh collection how the binds its mesh was skinned with differ from those rig bones' rest"""
+    if collection is None:
+        return
+    stored = collection.get(MESH_BIND_CORRECTIONS_KEY)
+    corrections = stored.to_dict() if stored is not None else {}
+    for bone, bind in binds:
+        rest = np.asarray(bone.matrix_local, dtype=np.float64)
+        correction = np.linalg.solve(rest, np.asarray(bind, dtype=np.float64))
+        if np.max(np.abs(correction - np.eye(4))) > _MESH_CORRECTION_FLOOR:
+            corrections[bone.name] = flatten_matrix(correction).tolist()
+    if corrections:
+        collection[MESH_BIND_CORRECTIONS_KEY] = corrections
+
+
+def mesh_bind_corrections(collection) -> dict:
+    """The bind corrections a mesh collection keeps, by bone name"""
+    stored = collection.get(MESH_BIND_CORRECTIONS_KEY) if collection is not None else None
+    if not stored:
+        return {}
+    return {name: matrix_from_flat(value) for name, value in stored.items()}
+
 
 READ_RIG_REQUIRED_DATA_KEYS = (
     "boneNames",
@@ -99,6 +160,14 @@ def resolve_data_bone(obj, name: str):
         if bone is not None:
             return bone
     return None
+
+
+def game_bone_name(bone) -> str:
+    """The name the game knows bone by: its rig's name for it, unless it was renamed in Blender"""
+    source = str(bone.get("cp77_rig_source_name", "") or "")
+    return (
+        source if source and bone.name == blender_bone_name(source) else str(bone.name)
+    )
 
 
 def resolve_bone_name(obj, name: str) -> str:
