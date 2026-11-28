@@ -1,5 +1,11 @@
-from bpy.types import Panel, UIList
+from bpy.types import Panel
 
+from ...blender.mesh_appearances import (
+    materials_built,
+    mesh_appearance_names,
+    mesh_collection,
+    shown_appearance,
+)
 from ...blender.workspace import is_animation_workspace
 from ...core.addon_identity import get_addon_preferences
 
@@ -11,39 +17,40 @@ def _meshtools_shown(context):
     return bool(preferences.show_modtools and preferences.show_meshtools)
 
 
-class CP77_UL_MeshAppearances(UIList):
-    """Draws one row per mesh appearance"""
-
-    bl_idname = "CP77_UL_mesh_appearances"
-
-    def draw_item(
-        self, context, layout, data, item, icon, active_data, active_property, index
-    ):
-        layout.prop(item, "name", text="", emboss=False)
+def _active_collection(context):
+    obj = getattr(context, "active_object", None)
+    return mesh_collection(obj) if obj is not None and obj.type == "MESH" else None
 
 
 def draw_appearances_tab(context, layout):
-    scene = context.scene
-    if not len(scene.cp77_mesh_appearances):
-        layout.operator("cp77.mesh_appearance_add", icon="ADD")
+    """The selected mesh's appearances, each with Display, Assign and Remove"""
+    collection = _active_collection(context)
+    if collection is None:
+        layout.label(text="Select a mesh to see its appearances")
         return
-    row = layout.row()
-    row.template_list(
-        "CP77_UL_mesh_appearances",
-        "",
-        scene,
-        "cp77_mesh_appearances",
-        scene,
-        "cp77_mesh_appearance_index",
-        rows=3,
-    )
-    column = row.column(align=True)
-    column.operator("cp77.mesh_appearance_add", text="", icon="ADD")
-    column.operator("cp77.mesh_appearance_remove", text="", icon="REMOVE")
+    shown = shown_appearance(collection)
+    built = materials_built(collection)
     column = layout.column(align=True)
-    column.operator("cp77.mesh_appearance_display")
-    column.operator("cp77.mesh_appearance_assign")
-    column.operator("cp77.mesh_appearance_reset")
+    # Imported without materials: the appearances are listed but stay as they are until their materials are built.
+    column.enabled = built
+    for name in mesh_appearance_names(collection):
+        row = column.row(align=True)
+        row.operator(
+            "cp77.mesh_appearance_display",
+            text=name,
+            icon="RADIOBUT_ON" if name == shown else "RADIOBUT_OFF",
+            depress=name == shown,
+        ).appearance = name
+        row.operator("cp77.mesh_appearance_assign", text="", icon="CHECKMARK").appearance = name
+        row.operator("cp77.mesh_appearance_remove", text="", icon="X").appearance = name
+    row = layout.row(align=True)
+    if built:
+        row.operator("cp77.mesh_appearance_add", icon="ADD")
+    else:
+        row.operator("cp77.mesh_build_materials", icon="MATERIAL")
+    reset = row.row(align=True)
+    reset.enabled = built
+    reset.operator("cp77.mesh_appearance_reset", icon="LOOP_BACK")
 
 
 class CP77_PT_MeshAppearanceMaterials(Panel):
@@ -61,7 +68,7 @@ class CP77_PT_MeshAppearanceMaterials(Panel):
             obj is not None
             and obj.type == "MESH"
             and len(obj.material_slots) > 0
-            and len(context.scene.cp77_mesh_appearances) > 0
+            and len(obj.data.cp77_appearance_materials) > 0
             and _meshtools_shown(context)
         )
 
@@ -72,21 +79,9 @@ class CP77_PT_MeshAppearanceMaterials(Panel):
         for row_index, item in enumerate(obj.data.cp77_appearance_materials):
             if item.slot_index != slot_index:
                 continue
-            box = layout.box()
-            header = box.row(align=True)
-            header.prop(item, "material", text="")
-            header.operator(
-                "cp77.mesh_appearance_use_add", text="", icon="ADD"
-            ).row = row_index
-            header.operator(
+            row = layout.row(align=True)
+            row.label(text=item.appearance)
+            row.prop(item, "material", text="")
+            row.operator(
                 "cp77.mesh_appearance_material_remove", text="", icon="X"
             ).row = row_index
-            for use_index, use in enumerate(item.appearances):
-                line = box.row(align=True)
-                line.prop(use, "appearance", text="")
-                remove = line.operator(
-                    "cp77.mesh_appearance_use_remove", text="", icon="REMOVE"
-                )
-                remove.row = row_index
-                remove.use = use_index
-        layout.operator("cp77.mesh_appearance_material_add", icon="ADD")

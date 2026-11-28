@@ -10,7 +10,7 @@ from ...blender.context import (
     store_current_context,
 )
 from ...blender.identity import rna_identity, rna_is_live
-from ...blender.mesh import is_mesh
+from ...blender.mesh import is_mesh, move_before_armature
 from ...blender.mesh_appearances import (
     restore_appearance_materials,
     stash_appearance_materials,
@@ -27,6 +27,7 @@ from ...blender.transactions import (
     track_created_since,
     track_mesh_object,
     track_mutation,
+    track_new_modifier,
     track_object_state,
     transactional,
 )
@@ -48,6 +49,8 @@ _SAFE_JOIN_SUBMESH_INDEX = "cp77_safe_join_submesh_index"
 # its edited geometry back with its own modifiers, rig, transform and properties.
 _SAFE_JOIN_OBJECT = "cp77_safe_join_object"
 _SAFE_JOIN_COLLECTIONS = "cp77_safe_join_collections"
+# The joined mesh's modifiers when Safe Join made it; the ones added while joined go to every submesh at Split.
+_SAFE_JOIN_MODIFIERS = "cp77_safe_join_modifiers"
 
 
 def _submesh_positions(context, objects):
@@ -229,6 +232,9 @@ def safe_join(context):
             raise
         joined = context.view_layer.objects.active
         joined.name = fit_id_name(active.name, "_joined")
+        started = json.dumps([modifier.name for modifier in joined.modifiers], separators=(",", ":"))
+        for _obj, marker in staged:
+            marker[_SAFE_JOIN_MODIFIERS] = started
         # The join leaves the other copies' meshes without users.
         for _copy, mesh in copies:
             if rna_is_live(mesh) and not mesh.users:
@@ -324,10 +330,10 @@ def _return_to_original(piece, original, marker):
     old = original.data
     _keep_own_mesh_data(piece, original)
     mesh = piece.data
-    # The join moved the vertices into the joined object's space; the original keeps its own transform.
+    # The join moved the vertices and shape keys into the joined object's space; the original keeps its own transform.
     matrix = original.matrix_world.inverted_safe() @ piece.matrix_world
     if not np.allclose(np.array(matrix), np.eye(4), rtol=0.0, atol=1e-7):
-        mesh.transform(matrix)
+        mesh.transform(matrix, shape_keys=True)
     collections = _marker_collections(marker, piece.users_collection)
     for collection in (*collections, *piece.users_collection):
         track_collection_state(collection)
@@ -345,10 +351,41 @@ def _return_to_original(piece, original, marker):
     old.name = fit_id_name("CP77_SafeSplit_", name)
     mesh.name = name
     remove_datablock_on_commit("meshes", old)
+    _link(original, collections)
+    _carry_added_modifiers(piece, original, marker)
     for collection in tuple(piece.users_collection):
         collection.objects.unlink(piece)
-    _link(original, collections)
     remove_datablock_on_commit("objects", piece)
+
+
+def _carry_added_modifiers(piece, original, marker):
+    """Give the submesh the modifiers added to the joined mesh while it was joined, on the same side of its Armature"""
+    try:
+        started = set(json.loads(marker[_SAFE_JOIN_MODIFIERS]))
+    except (KeyError, TypeError, ValueError):
+        return
+    armature = next(
+        (index for index, item in enumerate(piece.modifiers) if item.type == "ARMATURE"),
+        None,
+    )
+    for index, modifier in enumerate(piece.modifiers):
+        if modifier.name in started:
+            continue
+        held = {item.name for item in original.modifiers}
+        with bpy.context.temp_override(
+            object=piece,
+            active_object=piece,
+            selected_objects=[piece, original],
+            selected_editable_objects=[piece, original],
+        ):
+            require_finished(
+                bpy.ops.object.modifier_copy_to_selected(modifier=modifier.name),
+                f"Copy {modifier.name} to {original.name}",
+            )
+        copied = next(item for item in original.modifiers if item.name not in held)
+        track_new_modifier(original, copied)
+        if armature is not None and index < armature:
+            move_before_armature(original, copied)
 
 
 @transactional("Safe split")

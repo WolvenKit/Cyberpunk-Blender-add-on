@@ -7,6 +7,7 @@ from ...blender.context import (
     safe_mode_switch,
     store_current_context,
 )
+from ...blender.mesh import move_before_armature
 from ...blender.operator_results import OperationResult
 from ...blender.selection import selected_meshes
 from ...blender.shapekeys import has_shape_keys
@@ -23,7 +24,7 @@ from ..model import AutofitRequest
 from ..refit_catalog import resolve_refitter
 from .lattice_service import add_lattice
 from .shapekey_service import (
-    apply_modifier_as_shapekey,
+    apply_modifiers_as_shapekey,
     key_coordinates,
     move_with_basis,
     rest_shape,
@@ -78,17 +79,6 @@ def apply_refitter(obj):
                     error,
                     exc_info=True,
                 )
-
-
-def _deform_before_armature(mesh, modifier):
-    """Move a refit modifier ahead of the first Armature modifier"""
-    modifiers = mesh.modifiers
-    armature = next(
-        (index for index, item in enumerate(modifiers) if item.type == "ARMATURE"), None
-    )
-    current = modifiers.find(modifier.name)
-    if armature is not None and current > armature:
-        modifiers.move(current, armature)
 
 
 def resolve_refit_selection(context):
@@ -213,7 +203,7 @@ def _run_autofit(
             modifier = mesh.modifiers.new(main_lattice.name, "LATTICE")
             track_new_modifier(mesh, modifier)
             modifier.object = main_lattice
-            _deform_before_armature(mesh, modifier)
+            move_before_armature(mesh, modifier)
             added.append(modifier.name)
         if addon_lattice and not any(
             mod.type == "LATTICE" and mod.object == addon_lattice
@@ -223,16 +213,16 @@ def _run_autofit(
             modifier = mesh.modifiers.new(addon_lattice.name, "LATTICE")
             track_new_modifier(mesh, modifier)
             modifier.object = addon_lattice
-            _deform_before_armature(mesh, modifier)
+            move_before_armature(mesh, modifier)
             added.append(modifier.name)
         if not added:
             continue
         modified += 1
         if try_auto_apply:
             refitted.add(mesh.data.as_pointer())
-            for modifier_name in added:
-                with rest_shape(mesh):
-                    apply_modifier_as_shapekey(context, mesh, modifier_name)
+            # The add-on deforms the refitted shape, so both lattices are applied together as the stack shows them.
+            with rest_shape(mesh):
+                apply_modifiers_as_shapekey(context, mesh, added)
             apply_refitter(mesh)
 
     if modified == 0:

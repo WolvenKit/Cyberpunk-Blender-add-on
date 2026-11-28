@@ -111,7 +111,9 @@ def add_shrinkwrap(context, request: ShrinkwrapRequest):
                 pending.append((obj, modifier))
 
         if pending:
-            positions = modifier_positions(context, pending)
+            positions = modifier_positions(
+                context, [(obj, (modifier,)) for obj, modifier in pending]
+            )
             for (obj, modifier), shrunk in zip(pending, positions):
                 name = modifier.name
                 obj.modifiers.remove(modifier)

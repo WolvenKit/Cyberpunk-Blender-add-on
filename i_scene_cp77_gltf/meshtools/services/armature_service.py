@@ -1,5 +1,7 @@
 import re
 
+import bpy
+
 from ...blender.context import preserved_context, safe_mode_switch
 from ...blender.mesh_validation import rig_weighted_group_names
 from ...blender.operator_results import OperationResult
@@ -86,6 +88,25 @@ def _selected_mesh_armatures(meshes):
     return tuple(targets.values())
 
 
+def _remove_groups_of_removed_bones(removed_by_armature):
+    """Drop the vertex groups named for removed bones from every mesh their armature deforms or parents"""
+    for armature, names in removed_by_armature.items():
+        if not names:
+            continue
+        for obj in bpy.data.objects:
+            driven = obj.type == "MESH" and (
+                obj.parent is armature
+                or any(
+                    modifier.type == "ARMATURE" and modifier.object is armature
+                    for modifier in obj.modifiers
+                )
+            )
+            if not driven:
+                continue
+            for group in [group for group in obj.vertex_groups if group.name in names]:
+                obj.vertex_groups.remove(group)
+
+
 def delete_orphan_bones(context):
     meshes = tuple(obj for obj in context.selected_objects if obj.type == "MESH")
     if not meshes:
@@ -123,6 +144,7 @@ def delete_orphan_bones(context):
 
     removed = 0
     processed = 0
+    removed_by_armature = {}
     try:
         with preserved_context() as snapshot:
             safe_mode_switch("OBJECT")
@@ -154,6 +176,7 @@ def delete_orphan_bones(context):
                 for name in orphan_names:
                     bones.remove(bones[name])
                     removed += 1
+                removed_by_armature[armature] = set(orphan_names)
                 processed += 1
     except Exception as error:
         message = f"Bone cleanup stopped: {error}"
@@ -174,6 +197,7 @@ def delete_orphan_bones(context):
         return OperationResult.cancelled(
             "Associated armatures could not enter Edit Mode."
         )
+    _remove_groups_of_removed_bones(removed_by_armature)
     message = f"Removed {removed} orphan bone(s) from {processed} armature(s)."
     if skipped:
         return OperationResult.finished(

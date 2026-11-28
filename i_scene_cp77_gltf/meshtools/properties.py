@@ -1,11 +1,9 @@
 import bpy
 
-from ..blender.mesh_appearances import set_use_appearance
 from ..blender.mesh_validation import DEFAULT_CHECKS
 
 _VERTEX_GROUP_ITEMS = (("None", "None", "No vertex group"),)
 _VERTEX_GROUP_SIGNATURE = None
-_APPEARANCE_ITEMS = [("0", "", "", 0)]
 
 
 def _selected_group_signature(context):
@@ -40,20 +38,10 @@ def vertex_group_items(_owner, context):
     return _VERTEX_GROUP_ITEMS
 
 
-def appearance_items(_owner, context):
-    scene = getattr(context, "scene", None) or bpy.context.scene
-    _APPEARANCE_ITEMS[:] = [
-        (str(index), appearance.name, "", index)
-        for index, appearance in enumerate(scene.cp77_mesh_appearances)
-    ] or [("0", "", "", 0)]
-    return _APPEARANCE_ITEMS
-
-
 def clear_property_caches():
     global _VERTEX_GROUP_ITEMS, _VERTEX_GROUP_SIGNATURE
     _VERTEX_GROUP_ITEMS = (("None", "None", "No vertex group"),)
     _VERTEX_GROUP_SIGNATURE = None
-    _APPEARANCE_ITEMS[:] = [("0", "", "", 0)]
 
 
 class Vertex_Group_Properties(bpy.types.PropertyGroup):
@@ -88,13 +76,18 @@ class MeshValidationProperties(bpy.types.PropertyGroup):
     )
     check_degenerate_faces: bpy.props.BoolProperty(
         name="Degenerate Faces",
-        description="Find faces without area; Fix dissolves them",
+        description="Find faces without area and say so; they export as they are",
         default=DEFAULT_CHECKS["check_degenerate_faces"],
     )
     check_degenerate_uvs: bpy.props.BoolProperty(
         name="UV-Degenerate Faces",
-        description="Find faces without UV area; Fix dissolves them",
+        description="Find faces without UV area and say so; they export as they are",
         default=DEFAULT_CHECKS["check_degenerate_uvs"],
+    )
+    check_garment_support: bpy.props.BoolProperty(
+        name="Partial GarmentSupport",
+        description="Find meshes where only some submeshes have GarmentSupport, which WolvenKit drops for the whole mesh, and say so",
+        default=DEFAULT_CHECKS["check_garment_support"],
     )
 
     last_status: bpy.props.StringProperty(default="", options={"SKIP_SAVE"})
@@ -116,25 +109,13 @@ class MeshAnalysisProperties(bpy.types.PropertyGroup):
     )
 
 
-class MeshAppearance(bpy.types.PropertyGroup):
-    name: bpy.props.StringProperty(name="Name", default="appearance")
-
-
-class MeshAppearanceUse(bpy.types.PropertyGroup):
-    index: bpy.props.IntProperty(name="Appearance", min=0)
-    appearance: bpy.props.EnumProperty(
-        name="Appearance",
-        description="The appearance that shows this material in the slot",
-        items=appearance_items,
-        get=lambda self: self.index,
-        set=set_use_appearance,
-    )
-
-
 class MeshAppearanceMaterial(bpy.types.PropertyGroup):
+    """The material one slot of a mesh shows in one of the mesh's appearances"""
+
+    appearance: bpy.props.StringProperty(name="Appearance")
     slot_index: bpy.props.IntProperty(name="Material Slot", min=0)
+    material_name: bpy.props.StringProperty(name="Game Material")
     material: bpy.props.PointerProperty(name="Material", type=bpy.types.Material)
-    appearances: bpy.props.CollectionProperty(type=MeshAppearanceUse)
 
 
 class MeshAppearanceOriginal(bpy.types.PropertyGroup):

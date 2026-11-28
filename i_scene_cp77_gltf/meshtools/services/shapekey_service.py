@@ -47,9 +47,9 @@ def move_with_basis(obj, displacement):
 @contextmanager
 def _evaluated_alone(items):
     disabled, hidden = [], []
-    for obj, modifier in items:
+    for obj, kept in items:
         for other in obj.modifiers:
-            if other != modifier and other.show_viewport:
+            if all(other != modifier for modifier in kept) and other.show_viewport:
                 other.show_viewport = False
                 disabled.append(other)
         if obj.hide_viewport or obj.hide_get():
@@ -58,7 +58,7 @@ def _evaluated_alone(items):
             obj.hide_set(False)
     try:
         with ExitStack() as stack:
-            for obj, _modifier in items:
+            for obj, _kept in items:
                 stack.enter_context(rest_shape(obj))
             yield
     finally:
@@ -70,16 +70,18 @@ def _evaluated_alone(items):
 
 
 def modifier_positions(context, items):
+    """The rest-shape positions of each object deformed by only its listed modifiers, in stack order"""
     results = []
     with _evaluated_alone(items):
         depsgraph = context.evaluated_depsgraph_get()
-        for obj, modifier in items:
+        for obj, kept in items:
             evaluated = obj.evaluated_get(depsgraph)
             mesh = evaluated.to_mesh()
             try:
                 if len(mesh.vertices) != len(obj.data.vertices):
+                    names = ", ".join(modifier.name for modifier in kept)
                     raise RuntimeError(
-                        f"{modifier.name} changed the vertex count of {obj.name}"
+                        f"{names} changed the vertex count of {obj.name}"
                     )
                 positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
                 mesh.vertices.foreach_get("co", positions)
@@ -99,14 +101,15 @@ def add_positions_as_shape_key(obj, name, positions):
     return key
 
 
-def apply_modifier_as_shapekey(context, obj, mod_name, keep_modifier=False):
+def apply_modifiers_as_shapekey(context, obj, mod_names):
+    """Apply the named modifiers, deforming one after another as their stack does, as one shape key named for the first"""
     previous_mode = get_safe_mode()
     safe_mode_switch("OBJECT")
     try:
-        modifier = obj.modifiers[mod_name]
-        (positions,) = modifier_positions(context, ((obj, modifier),))
-        add_positions_as_shape_key(obj, mod_name, positions)
-        if not keep_modifier:
+        modifiers = tuple(obj.modifiers[name] for name in mod_names)
+        (positions,) = modifier_positions(context, ((obj, modifiers),))
+        add_positions_as_shape_key(obj, mod_names[0], positions)
+        for modifier in modifiers:
             obj.modifiers.remove(modifier)
     finally:
         if previous_mode != "OBJECT":

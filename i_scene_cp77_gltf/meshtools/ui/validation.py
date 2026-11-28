@@ -25,6 +25,7 @@ def draw_glb_mesh_validation(context, layout):
     checks.prop(props, "check_missing_uv")
     checks.prop(props, "check_degenerate_faces")
     checks.prop(props, "check_degenerate_uvs")
+    checks.prop(props, "check_garment_support")
 
     row = column.row(align=True)
     row.operator("cp77.validate_glb_meshes", text="Validate", icon="VIEWZOOM")
