@@ -7,6 +7,7 @@ from ...bartmoss.hierarchy import parent_depth
 from ...bartmoss.vehicle import vehicle_axle_geometry
 from ...blender.armature_bones import bone_by_aliases
 from ...blender.collections import collection_parent_map
+from ...blender.entity.records import appearance_name_of, component_name_of
 from ...blender.operator_results import OperationResult
 from ...blender.physics.vehicle_geometry import (
     WHEEL_FIELDS,
@@ -228,7 +229,7 @@ def _representative_wheel(objects):
     return min(
         objects,
         key=lambda obj: (
-            0 if "tire" in str(obj.get("componentName", obj.name)).casefold() else 1,
+            0 if "tire" in (component_name_of(obj) or obj.name).casefold() else 1,
             obj.name.casefold(),
         ),
     )
@@ -279,7 +280,7 @@ def setup_vehicle_from_rig(context, rig):
     autofit_vehicle(vehicle, context=context)
     appearance_name = (
         str(
-            appearance_collection.get("appearanceName", "")
+            appearance_name_of(appearance_collection)
             or appearance_collection.name
         )
         if appearance_collection is not None

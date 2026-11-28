@@ -389,11 +389,6 @@ def draw_dangles(layout, context, px_s):
         row = layout.row(align=True)
         row.operator("dangle.validate_animgraph", icon="CHECKMARK", text="Validate")
         row.operator("dangle.switch_to_graph", icon="NODETREE", text="Graph View")
-        if st.animgraph_tree_name:
-            sync_row = layout.row(align=True)
-            sync_row.operator(
-                "dangle.push_to_graph", icon="FILE_REFRESH", text="Resync Graph"
-            )
 
     # The whole graph plays in the Animation workspace; here the selected dangle simulates on the current pose.
     preview_box = layout.box()

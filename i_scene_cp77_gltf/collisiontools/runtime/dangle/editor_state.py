@@ -79,7 +79,7 @@ def _get_bone_name(node_dict, key):
     b_dict = _get_wk(node_dict, key, {})
     name_obj = _get_wk(b_dict, "name", {})
     val = name_obj.get("$value", "") if isinstance(name_obj, dict) else name_obj
-    return str(val) if val else ""
+    return str(val) if val and str(val) != "None" else ""
 
 
 def _build_document_index(obj, target_types):
@@ -738,6 +738,12 @@ def _parse_dangle_as_node(sim_data, addon_state, node_map, node_label):
     for source_path, ref, c_node in constraint_leaves(dyng_ref, node_map):
         c_type = c_node.get("$type")
         item = None
+        # Places that share one constraint name its definition's handle; an edit through one reaches the others.
+        shared = (
+            str(ref.get("HandleId", ref.get("HandleRefId", "")))
+            if isinstance(ref, dict)
+            else ""
+        )
         if c_type == "animDyngConstraintLink":
             b1 = _get_bone_name(c_node, "bone1")
             b2 = _get_bone_name(c_node, "bone2")
@@ -826,6 +832,7 @@ def _parse_dangle_as_node(sim_data, addon_state, node_map, node_label):
                 order.constraint_index = len(target_p.ellipsoid_constraints) - 1
 
         if item is not None:
+            item.shared_handle = shared
             imported_paths.append(source_path)
         else:
             warnings.append(
@@ -1172,6 +1179,7 @@ def serialize_editor_state(addon_state):
                     particle_data["links"].append(
                         {
                             "sourcePath": link.source_path,
+                            "sharedHandle": link.shared_handle,
                             "targetBone": link.target_bone,
                             "linkType": link.link_type,
                             "lowerRatio": link.lower_ratio,
@@ -1185,6 +1193,7 @@ def serialize_editor_state(addon_state):
                     particle_data["ellipsoids"].append(
                         {
                             "sourcePath": ellipsoid.source_path,
+                            "sharedHandle": ellipsoid.shared_handle,
                             "targetBone": ellipsoid.target_bone,
                             "radius": ellipsoid.radius,
                             "scale1": ellipsoid.scale1,
@@ -1203,6 +1212,7 @@ def serialize_editor_state(addon_state):
                     particle_data["pendulums"].append(
                         {
                             "sourcePath": pendulum.source_path,
+                            "sharedHandle": pendulum.shared_handle,
                             "targetBone": pendulum.target_bone,
                             "constraintType": pendulum.constraint_type,
                             "halfApertureAngle": pendulum.half_aperture_angle,
@@ -1475,6 +1485,7 @@ def _parse_editor_state(data, addon_state):
                 for raw_link in raw_particle.get("links", []):
                     link = particle.link_constraints.add()
                     link.source_path = str(raw_link.get("sourcePath", ""))
+                    link.shared_handle = str(raw_link.get("sharedHandle", ""))
                     link.target_bone = str(raw_link.get("targetBone", ""))
                     link.link_type = str(raw_link.get("linkType", "FIXED"))
                     link.lower_ratio = float(raw_link.get("lowerRatio", 100.0))
@@ -1490,6 +1501,7 @@ def _parse_editor_state(data, addon_state):
                 for raw_ellipsoid in raw_particle.get("ellipsoids", []):
                     ellipsoid = particle.ellipsoid_constraints.add()
                     ellipsoid.source_path = str(raw_ellipsoid.get("sourcePath", ""))
+                    ellipsoid.shared_handle = str(raw_ellipsoid.get("sharedHandle", ""))
                     ellipsoid.target_bone = str(raw_ellipsoid.get("targetBone", ""))
                     ellipsoid.radius = float(raw_ellipsoid.get("radius", 0.1))
                     ellipsoid.scale1 = float(raw_ellipsoid.get("scale1", 1.0))
@@ -1504,6 +1516,7 @@ def _parse_editor_state(data, addon_state):
                 for raw_pendulum in raw_particle.get("pendulums", []):
                     pendulum = particle.pendulum_constraints.add()
                     pendulum.source_path = str(raw_pendulum.get("sourcePath", ""))
+                    pendulum.shared_handle = str(raw_pendulum.get("sharedHandle", ""))
                     pendulum.target_bone = str(raw_pendulum.get("targetBone", ""))
                     pendulum.constraint_type = str(
                         raw_pendulum.get("constraintType", "CONE")
@@ -1593,6 +1606,71 @@ def _parse_editor_state(data, addon_state):
             )
 
     return len(addon_state.dangle_nodes)
+
+
+def chain_arrangement(addon_state, node_index: int) -> list:
+    """A Dangle node's chains as the editor holds them: each particle's bone, and the whole of one without a bone"""
+    node_data = serialize_editor_state(addon_state)["dangleNodes"][node_index]
+    return [
+        {
+            "name": chain["name"],
+            "solver": chain["solver"],
+            "particles": [
+                {"bone": particle["bone"]}
+                if particle.get("bone")
+                else {"bone": "", "data": particle}
+                for particle in chain["particles"]
+            ],
+        }
+        for chain in node_data["chains"]
+    ]
+
+
+def regroup_chains(addon_state, arrangements) -> None:
+    """Group each Dangle node's particles into the chains arrangements keeps for its source handle"""
+    # A particle the arrangement doesn't list, one added in the Graph View, keeps the chain its bone name gives it.
+    if not any(arrangements.values()):
+        return
+    data = serialize_editor_state(addon_state)
+    for node_data in data["dangleNodes"]:
+        stored = arrangements.get(node_data.get("sourceHandle"))
+        if not stored:
+            continue
+        parsed = [
+            particle for chain in node_data["chains"] for particle in chain["particles"]
+        ]
+        solver = node_data["chains"][0]["solver"] if node_data["chains"] else "DYNG"
+        by_bone = {
+            particle["bone"]: particle for particle in parsed if particle["bone"]
+        }
+        chains = []
+        for entry in stored:
+            particles = []
+            for item in entry.get("particles", ()):
+                bone = str(item.get("bone", "") or "")
+                if bone in by_bone:
+                    particles.append(by_bone.pop(bone))
+                elif not bone and isinstance(item.get("data"), dict):
+                    particles.append({**item["data"], "bone": "", "sourceIndex": -1})
+            chains.append(
+                {
+                    "name": str(entry.get("name", "Chain")),
+                    "solver": solver,
+                    "particles": particles,
+                }
+            )
+        for particle in parsed:
+            if by_bone.pop(particle["bone"], None) is None:
+                continue
+            prefix = _bone_prefix(particle["bone"])
+            chain = next((chain for chain in chains if chain["name"] == prefix), None)
+            if chain is None:
+                chain = {"name": prefix, "solver": solver, "particles": []}
+                chains.append(chain)
+            chain["particles"].append(particle)
+        node_data["chains"] = chains
+    _clear_addon_state(addon_state)
+    _parse_editor_state(data, addon_state)
 
 
 def restore_editor_state(addon_state, backup):

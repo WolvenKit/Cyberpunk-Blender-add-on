@@ -6,9 +6,15 @@ import os
 from ...assetio.documents import DocumentSession
 from ...assetio.index import IndexPolicy, build_asset_index
 from ...assetio.paths import normalize_local_path, split_source_raw_root
+from ...blender.entity.records import (
+    appearance_name_of,
+    entity_depot_path,
+    entity_of,
+    entity_source_path,
+)
 from ...blender.operator_results import OperationResult
 from ...core.addon_identity import get_addon_preferences
-from ...core.log import debug_exception, get_logger
+from ...core.log import FILE_ONLY, debug_exception, get_logger
 from ...physics.domain.vehicle.game_data import (
     entity_appearance_names,
     entity_vehicle_data,
@@ -37,7 +43,7 @@ _record_variants = {}
 
 def _entity_collection(vehicle):
     collection = vehicle.appearance_collection
-    if collection is None or not collection.get("cp77_entity_imported", False):
+    if entity_of(collection) is None:
         raise ValueError(
             "Resolve an imported entity appearance from the vehicle MetaRig first"
         )
@@ -45,7 +51,7 @@ def _entity_collection(vehicle):
 
 
 def _entity_source(collection):
-    entity_source = str(collection.get("cp77_entity_source", "") or "")
+    entity_source = entity_source_path(collection)
     if not entity_source:
         raise ValueError("The imported entity collection has no source document path")
     return entity_source
@@ -65,7 +71,7 @@ def project_source(vehicle):
     collection = getattr(vehicle, "appearance_collection", None)
     if collection is None:
         return ""
-    return str(collection.get("cp77_entity_source", "") or "")
+    return entity_source_path(collection)
 
 
 def _tweak_sources(vehicle, context):
@@ -87,15 +93,15 @@ def _resource_root(vehicle):
 def _imported_entity(vehicle):
     """(depot path, appearance, exported entity) of the imported entity, or None"""
     collection = getattr(vehicle, "appearance_collection", None)
-    if collection is None or not collection.get("cp77_entity_imported", False):
+    if entity_of(collection) is None:
         return None
-    entity_path = str(collection.get("depotPath", "") or "")
+    entity_path = entity_depot_path(collection)
     if not entity_path:
         return None
     return (
         entity_path,
-        str(collection.get("appearanceName", "") or ""),
-        str(collection.get("cp77_entity_source", "") or ""),
+        appearance_name_of(collection),
+        entity_source_path(collection),
     )
 
 
@@ -218,6 +224,15 @@ def _load_vehicle_tweaks(vehicle, context):
     )
     for warning in warnings:
         _LOG.info("Vehicle tweak override %s", warning)
+    # What TweakXL would skip or ignore in game, such as a base a later file defines.
+    notes = [line for line in database.diagnostics if not line.startswith("Skipped ")]
+    if notes:
+        _LOG.info(
+            "Vehicle tweaks: %d note(s):\n%s",
+            len(notes),
+            "\n".join(notes),
+            extra=FILE_ONLY,
+        )
     return sources, database, warnings
 
 
@@ -326,8 +341,8 @@ def resolve_vehicle_data(context):
             )
             progress.progress_update(60)
 
-            entity_path = str(collection.get("depotPath", "") or "")
-            appearance_name = str(collection.get("appearanceName", "") or "")
+            entity_path = entity_depot_path(collection)
+            appearance_name = appearance_name_of(collection)
             with DocumentSession() as documents:
                 entity_document = documents.payload(entity_source)
                 entity_data = entity_vehicle_data(entity_document, entity_path)

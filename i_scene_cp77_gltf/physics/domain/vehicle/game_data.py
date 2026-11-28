@@ -921,7 +921,8 @@ _VEHICLE_CLASS_TOKEN = re.compile(r"(sport|standard|sportbike|utility|special)\d
 
 def vehicle_record_kind(record):
     """'BIKE' for a resolved vehicle record that has a bike drive model, else 'CAR'"""
-    return "BIKE" if "bikeDriveModelData" in record.fields else "CAR"
+    # Every vehicle has the field from the Vehicle schema; only a bike names a record in it.
+    return "BIKE" if record.fields.get("bikeDriveModelData") else "CAR"
 
 
 def vehicle_record_label(record_id):

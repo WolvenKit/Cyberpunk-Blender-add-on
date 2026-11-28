@@ -9,12 +9,10 @@ from ...blender.workspace import is_animation_workspace, show_graph
 from ...core.log import get_logger
 from ...core.notifications import import_operation, report
 from ...exporters.animgraph.operators import AnimGraphExportPath
-from ..blender.dangle_context import get_active_rig, rig_for_context
+from ..blender.dangle_context import get_active_rig
 from ..services.dangles.sync import (
     export_from_specialist_editor,
     import_into_both_editors,
-    sync_editor_to_graph,
-    sync_graph_to_editor,
     validate_imported_document,
 )
 from ..services.dangles.view import (
@@ -269,82 +267,3 @@ class DANGLE_OT_switch_to_editor(bpy.types.Operator):
             self, "INFO", f"Returned to the Dangle editor for {rig.name}.", logger=_LOG
         )
         return {"FINISHED"}
-
-
-def _editor_to_graph(operator, context):
-    rig = get_active_rig(context) or rig_for_context(context)
-    if rig is None:
-        return {"CANCELLED"}
-    if rig.dangle_state.is_playing:
-        report(
-            operator, "ERROR", "Stop Dangle preview before synchronizing.", logger=_LOG
-        )
-        return {"CANCELLED"}
-    try:
-        tree = sync_editor_to_graph(rig, context)
-    except Exception as exc:
-        report(operator, "ERROR", str(exc), logger=_LOG, error=exc)
-        return {"CANCELLED"}
-    report(
-        operator,
-        "INFO",
-        f"Synchronized Dangle editor changes to graph {tree.name}.",
-        logger=_LOG,
-    )
-    return {"FINISHED"}
-
-
-def _graph_to_editor(operator, context):
-    rig = rig_for_context(context) or get_active_rig(context)
-    if rig is None:
-        return {"CANCELLED"}
-    if rig.dangle_state.is_playing:
-        report(
-            operator, "ERROR", "Stop Dangle preview before synchronizing.", logger=_LOG
-        )
-        return {"CANCELLED"}
-    try:
-        count, summary = sync_graph_to_editor(rig)
-    except Exception as exc:
-        report(operator, "ERROR", str(exc), logger=_LOG, error=exc)
-        return {"CANCELLED"}
-    report(
-        operator,
-        "INFO",
-        f"Synchronized graph changes to the Dangle editor: {count} Dangle node(s), "
-        f"{summary.get('dragNodes', 0)} Drag node(s).",
-        logger=_LOG,
-    )
-    return {"FINISHED"}
-
-
-class DANGLE_OT_push_to_graph(bpy.types.Operator):
-    bl_idname = "dangle.push_to_graph"
-    bl_label = "Push Dangle Editor Changes to Graph"
-
-    def execute(self, context):
-        return _editor_to_graph(self, context)
-
-
-class DANGLE_OT_pull_from_graph(bpy.types.Operator):
-    bl_idname = "dangle.pull_from_graph"
-    bl_label = "Pull Graph Changes into Dangle Editor"
-
-    def execute(self, context):
-        return _graph_to_editor(self, context)
-
-
-class DANGLE_OT_push_to_editor(bpy.types.Operator):
-    bl_idname = "dangle.push_to_editor"
-    bl_label = "Push Graph Changes to Dangle Editor"
-
-    def execute(self, context):
-        return _graph_to_editor(self, context)
-
-
-class DANGLE_OT_pull_from_editor(bpy.types.Operator):
-    bl_idname = "dangle.pull_from_editor"
-    bl_label = "Pull Dangle Editor Changes into Graph"
-
-    def execute(self, context):
-        return _editor_to_graph(self, context)

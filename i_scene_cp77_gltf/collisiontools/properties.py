@@ -27,6 +27,7 @@ from .services.dangles.selection import (
     on_active_chain_update,
     on_active_particle_update,
 )
+from .services.dangles.sync import editor_value_edited
 from .services.scene import update_gravity
 from .services.vehicle import set_vehicle_game_camera
 from .services.vehicle_resolver import base_vehicle_choices, record_override_choices
@@ -108,20 +109,33 @@ ENUM_COLLISION_SHAPE_TYPE = [
 ]
 
 
+def _dangle_value_edited(self, _context):
+    editor_value_edited(self)
+
+
 class DANGLE_ConstraintLinkConfig(bpy.types.PropertyGroup):
     source_path: StringProperty(options={"HIDDEN"})
-    target_bone: StringProperty(name="Target Bone")
+    shared_handle: StringProperty(options={"HIDDEN"})
+    target_bone: StringProperty(name="Target Bone", update=_dangle_value_edited)
     link_type: EnumProperty(
-        name="Link Type", items=ENUM_DYNG_LINK_TYPE, default="FIXED"
+        name="Link Type",
+        items=ENUM_DYNG_LINK_TYPE,
+        default="FIXED",
+        update=_dangle_value_edited,
     )
-    lower_ratio: FloatProperty(name="Lower Bound (%)", default=100.0, min=0.0)
-    upper_ratio: FloatProperty(name="Upper Bound (%)", default=100.0, min=0.0)
+    lower_ratio: FloatProperty(
+        name="Lower Bound (%)", default=100.0, min=0.0, update=_dangle_value_edited
+    )
+    upper_ratio: FloatProperty(
+        name="Upper Bound (%)", default=100.0, min=0.0, update=_dangle_value_edited
+    )
 
     explicit_rest_distance: FloatProperty(
         name="Rest Distance",
         default=0.0,
         min=0.0,
         description="Cached reference-pose distance (0 = compute from pose)",
+        update=_dangle_value_edited,
     )
     stiffness: FloatProperty(
         name="Stiffness",
@@ -129,6 +143,7 @@ class DANGLE_ConstraintLinkConfig(bpy.types.PropertyGroup):
         min=0.0,
         max=1.0,
         description="Stiffness",
+        update=_dangle_value_edited,
     )
 
     look_at_axis: FloatVectorProperty(
@@ -136,37 +151,49 @@ class DANGLE_ConstraintLinkConfig(bpy.types.PropertyGroup):
         size=3,
         default=(1.0, 0.0, 0.0),
         description="REDengine bone-local look-at axis",
+        update=_dangle_value_edited,
     )
 
 
 class DANGLE_ConstraintEllipsoidConfig(bpy.types.PropertyGroup):
     source_path: StringProperty(options={"HIDDEN"})
-    target_bone: StringProperty(name="Constrained Bone")
-    radius: FloatProperty(name="Radius", default=0.1, min=0.0)
-    scale1: FloatProperty(name="Scale 1 (Z-)", default=1.0, min=0.001)
-    scale2: FloatProperty(name="Scale 2 (Z+)", default=1.0, min=0.001)
+    shared_handle: StringProperty(options={"HIDDEN"})
+    target_bone: StringProperty(name="Constrained Bone", update=_dangle_value_edited)
+    radius: FloatProperty(
+        name="Radius", default=0.1, min=0.0, update=_dangle_value_edited
+    )
+    scale1: FloatProperty(
+        name="Scale 1 (Z-)", default=1.0, min=0.001, update=_dangle_value_edited
+    )
+    scale2: FloatProperty(
+        name="Scale 2 (Z+)", default=1.0, min=0.001, update=_dangle_value_edited
+    )
 
     ellipsoid_transform_ls_quat: FloatVectorProperty(
         name="Ellipsoid Transform LS (wxyz)",
         size=4,
         default=(1.0, 0.0, 0.0, 0.0),
         description="Local-space rotation offset for ellipsoid (quaternion wxyz)",
+        update=_dangle_value_edited,
     )
     ellipsoid_transform_ls_offset: FloatVectorProperty(
         name="Ellipsoid Transform LS Offset",
         size=3,
         default=(0.0, 0.0, 0.0),
         description="Local-space translation offset for ellipsoid",
+        update=_dangle_value_edited,
     )
 
 
 class DANGLE_ConstraintPendulumConfig(bpy.types.PropertyGroup):
     source_path: StringProperty(options={"HIDDEN"})
-    target_bone: StringProperty(name="Attachment Bone")
+    shared_handle: StringProperty(options={"HIDDEN"})
+    target_bone: StringProperty(name="Attachment Bone", update=_dangle_value_edited)
     constraint_type: EnumProperty(
         name="Shape",
         items=ENUM_PENDULUM_CONSTRAINT_TYPE,
         default="CONE",
+        update=_dangle_value_edited,
     )
     half_aperture_angle: FloatProperty(
         name="Half Aperture Angle",
@@ -174,11 +201,13 @@ class DANGLE_ConstraintPendulumConfig(bpy.types.PropertyGroup):
         min=0.0,
         max=180.0,
         description="HALF of maximum angle between generating lines",
+        update=_dangle_value_edited,
     )
     projection_type: EnumProperty(
         name="Projection",
         items=ENUM_PENDULUM_PROJECTION_TYPE,
         default="DISABLED",
+        update=_dangle_value_edited,
     )
 
     cone_collision_radius: FloatProperty(
@@ -186,12 +215,14 @@ class DANGLE_ConstraintPendulumConfig(bpy.types.PropertyGroup):
         default=0.0,
         min=0.0,
         description="Radius of the cone constraint's collision capsule",
+        update=_dangle_value_edited,
     )
     cone_collision_height: FloatProperty(
         name="Cone Capsule Height Extent",
         default=0.0,
         min=0.0,
         description="Height extent of the cone constraint's collision capsule",
+        update=_dangle_value_edited,
     )
 
     cone_transform_ls_quat: FloatVectorProperty(
@@ -199,12 +230,14 @@ class DANGLE_ConstraintPendulumConfig(bpy.types.PropertyGroup):
         size=4,
         default=(1.0, 0.0, 0.0, 0.0),
         description="REDengine local-space rotation for the cone shape",
+        update=_dangle_value_edited,
     )
     cone_transform_ls_offset: FloatVectorProperty(
         name="Cone Transform LS Offset",
         size=3,
         default=(0.0, 0.0, 0.0),
         description="REDengine local-space translation for the cone shape",
+        update=_dangle_value_edited,
     )
 
 
@@ -224,158 +257,201 @@ class DANGLE_ConstraintOrderEntry(bpy.types.PropertyGroup):
 class DANGLE_CollisionShape(bpy.types.PropertyGroup):
     source_index: IntProperty(default=-1, min=-1, options={"HIDDEN"})
     name: StringProperty(name="Shape Name", default="Shape")
-    bone_name: StringProperty(name="Attached Bone")
+    bone_name: StringProperty(name="Attached Bone", update=_dangle_value_edited)
     shape_type: EnumProperty(
-        name="Type", items=ENUM_COLLISION_SHAPE_TYPE, default="SPHERE"
+        name="Type",
+        items=ENUM_COLLISION_SHAPE_TYPE,
+        default="SPHERE",
+        update=_dangle_value_edited,
     )
-    radius: FloatProperty(name="Radius", default=0.05, min=0.0)
+    radius: FloatProperty(
+        name="Radius", default=0.05, min=0.0, update=_dangle_value_edited
+    )
     height_extent: FloatProperty(
         name="Z Box Extent",
         default=0.1,
         min=0.0,
         description="Box half-extent along Z axis (most common capsule axis)",
+        update=_dangle_value_edited,
     )
     x_box_extent: FloatProperty(
         name="X Box Extent",
         default=0.0,
         min=0.0,
         description="Box half-extent along X axis",
+        update=_dangle_value_edited,
     )
     y_box_extent: FloatProperty(
         name="Y Box Extent",
         default=0.0,
         min=0.0,
         description="Box half-extent along Y axis",
+        update=_dangle_value_edited,
     )
-    offset_ls: FloatVectorProperty(name="Offset (LS)", size=3, default=(0.0, 0.0, 0.0))
+    offset_ls: FloatVectorProperty(
+        name="Offset (LS)", size=3, default=(0.0, 0.0, 0.0), update=_dangle_value_edited
+    )
     rotation_ls_quat: FloatVectorProperty(
         name="Rotation LS (wxyz)",
         size=4,
         default=(1.0, 0.0, 0.0, 0.0),
         description="Local-space rotation for collision shape (quaternion wxyz)",
+        update=_dangle_value_edited,
     )
 
 
 class DANGLE_Particle(bpy.types.PropertyGroup):
     source_index: IntProperty(default=-1, min=-1, options={"HIDDEN"})
-    bone_name: StringProperty(name="Bone")
+    bone_name: StringProperty(name="Bone", update=_dangle_value_edited)
 
-    mass: FloatProperty(name="Mass", default=1.0, min=0.001)
-    damping: FloatProperty(name="Damping", default=1.0, min=0.0)
-    pull_force: FloatProperty(name="Pull Force Factor", default=0.0, min=0.0)
+    mass: FloatProperty(
+        name="Mass", default=1.0, min=0.001, update=_dangle_value_edited
+    )
+    damping: FloatProperty(
+        name="Damping", default=1.0, min=0.0, update=_dangle_value_edited
+    )
+    pull_force: FloatProperty(
+        name="Pull Force Factor", default=0.0, min=0.0, update=_dangle_value_edited
+    )
     is_pinned: BoolProperty(
         name="Pinned (Skip Physics)",
         default=False,
         description="When set, particle follows animation, not simulation",
+        update=_dangle_value_edited,
     )
 
-    capsule_radius: FloatProperty(name="Capsule Radius", default=0.0, min=0.0)
-    capsule_height: FloatProperty(name="Capsule Height Extent", default=0.0, min=0.0)
+    capsule_radius: FloatProperty(
+        name="Capsule Radius", default=0.0, min=0.0, update=_dangle_value_edited
+    )
+    capsule_height: FloatProperty(
+        name="Capsule Height Extent", default=0.0, min=0.0, update=_dangle_value_edited
+    )
     capsule_axis_ls: FloatVectorProperty(
         name="Capsule Axis (LS)",
         size=3,
         default=(0.5, 0.0, 0.0),
         description="REDengine bone-local capsule axis",
+        update=_dangle_value_edited,
     )
     dyng_projection_type: EnumProperty(
         name="Dyng Projection",
         items=ENUM_DYNG_PARTICLE_PROJECTION_TYPE,
         default="SHORTEST_PATH",
+        update=_dangle_value_edited,
     )
     pos_projection_type: EnumProperty(
         name="Pos Projection",
         items=ENUM_POSITION_PROJECTION_TYPE,
         default="SHORTEST_PATH",
+        update=_dangle_value_edited,
     )
-    direction_reference_bone: StringProperty(name="Direction Reference Bone")
+    direction_reference_bone: StringProperty(
+        name="Direction Reference Bone", update=_dangle_value_edited
+    )
 
     spring_simulation_fps: FloatProperty(
         name="Simulation FPS",
         default=10.0,
         min=10.0,
         description="Internal fixed-step rate used by the standalone Spring solver",
+        update=_dangle_value_edited,
     )
     spring_constraint_radius: FloatProperty(
         name="Constraint Radius",
         default=0.5,
         min=0.0,
         description="Base radius of the two-sided ellipsoid surrounding the spring",
+        update=_dangle_value_edited,
     )
     spring_constraint_scale1: FloatProperty(
         name="Constraint Scale 1 (Z-)",
         default=1.0,
         min=0.01,
+        update=_dangle_value_edited,
     )
     spring_constraint_scale2: FloatProperty(
         name="Constraint Scale 2 (Z+)",
         default=1.0,
         min=0.01,
+        update=_dangle_value_edited,
     )
     spring_constraint_orientation: FloatVectorProperty(
         name="Constraint Orientation",
         size=2,
         default=(0.0, 90.0),
         description="REDengine X/Y rotation angles for the constraint ellipsoid",
+        update=_dangle_value_edited,
     )
     spring_pull_force_origin_ls: FloatVectorProperty(
         name="Pull Force Origin (LS)",
         size=3,
         default=(0.0, 0.0, 0.0),
         description="REDengine parent-bone-local attraction point",
+        update=_dangle_value_edited,
     )
     spring_projection_type: EnumProperty(
         name="Spring Projection",
         items=ENUM_SPRING_PROJECTION_TYPE,
         default="SHORTEST_PATH",
+        update=_dangle_value_edited,
     )
     spring_collision_radius: FloatProperty(
         name="Collision Sphere Radius",
         default=0.0,
         min=0.0,
+        update=_dangle_value_edited,
     )
 
     pendulum_simulation_fps: FloatProperty(
         name="Simulation FPS",
         default=10.0,
         min=10.0,
+        update=_dangle_value_edited,
     )
     pendulum_constraint_type: EnumProperty(
         name="Constraint Shape",
         items=ENUM_PENDULUM_CONSTRAINT_TYPE,
         default="CONE",
+        update=_dangle_value_edited,
     )
     pendulum_half_aperture_angle: FloatProperty(
         name="Half Aperture Angle",
         default=45.0,
         min=0.0,
         max=180.0,
+        update=_dangle_value_edited,
     )
     pendulum_constraint_orientation: FloatVectorProperty(
         name="Constraint Orientation",
         size=3,
         default=(90.0, 0.0, 0.0),
         description="REDengine X/Y/Z orientation angles for the pendulum constraint",
+        update=_dangle_value_edited,
     )
     pendulum_pull_force_direction_ls: FloatVectorProperty(
         name="Pull Force Direction (LS)",
         size=3,
         default=(0.0, 0.0, 0.0),
         description="REDengine parent-bone-local constant pull direction",
+        update=_dangle_value_edited,
     )
     pendulum_projection_type: EnumProperty(
         name="Projection",
         items=ENUM_PENDULUM_PROJECTION_TYPE,
         default="SHORTEST_PATH_ROTATIONAL",
+        update=_dangle_value_edited,
     )
     pendulum_collision_radius: FloatProperty(
         name="Collision Capsule Radius",
         default=0.0,
         min=0.0,
+        update=_dangle_value_edited,
     )
     pendulum_collision_height: FloatProperty(
         name="Collision Capsule Height Extent",
         default=0.0,
         min=0.0,
+        update=_dangle_value_edited,
     )
 
     link_constraints: CollectionProperty(type=DANGLE_ConstraintLinkConfig)
@@ -388,10 +464,12 @@ class DANGLE_DragNode(bpy.types.PropertyGroup):
     source_bone_name: StringProperty(
         name="Source Bone",
         description="Bone used to initialize the source point",
+        update=_dangle_value_edited,
     )
     bone_name: StringProperty(
         name="Bone",
         description="The bone to apply drag to",
+        update=_dangle_value_edited,
     )
     simulation_fps: FloatProperty(
         name="Simulation FPS",
@@ -399,62 +477,77 @@ class DANGLE_DragNode(bpy.types.PropertyGroup):
         min=1.0,
         max=240.0,
         description="Internal simulation rate for the drag integrator",
+        update=_dangle_value_edited,
     )
     source_speed_multiplier: FloatProperty(
         name="Speed Multiplier",
         default=10.0,
         min=0.0,
         description="Catch-up rate — higher = faster convergence, less visible lag",
+        update=_dangle_value_edited,
     )
     has_overshoot: BoolProperty(
         name="Has Overshoot",
         default=True,
         description="Enable velocity overshoot detection",
+        update=_dangle_value_edited,
     )
     overshoot_detection_min_speed: FloatProperty(
         name="Overshoot Min Speed",
         default=0.4,
         min=0.0,
+        update=_dangle_value_edited,
     )
     overshoot_detection_max_speed: FloatProperty(
         name="Overshoot Max Speed",
         default=4.0,
         min=0.0,
+        update=_dangle_value_edited,
     )
     overshoot_duration: FloatProperty(
         name="Overshoot Duration",
         default=1.0,
         min=0.0,
+        update=_dangle_value_edited,
     )
 
     use_steps: BoolProperty(
         name="Use Steps",
         default=False,
         description="When active, target moves in discrete steps",
+        update=_dangle_value_edited,
     )
     steps_target_speed_multiplier: FloatProperty(
         name="Steps Speed Multiplier",
         default=10000.0,
         min=0.0,
         description="Speed of target point when step movement is active",
+        update=_dangle_value_edited,
     )
     time_between_steps: FloatProperty(
         name="Time Between Steps",
         default=0.1,
         min=0.001,
         description="Duration of interval between steps (target follows bone)",
+        update=_dangle_value_edited,
     )
     time_in_step: FloatProperty(
         name="Time In Step",
         default=0.1,
         min=0.001,
         description="Duration of step (target frozen)",
+        update=_dangle_value_edited,
     )
 
 
 class DANGLE_Chain(bpy.types.PropertyGroup):
-    name: StringProperty(name="Name", default="Chain")
-    solver: EnumProperty(name="Solver", items=ENUM_SOLVER_TYPE, default="DYNG")
+    name: StringProperty(name="Name", default="Chain", update=_dangle_value_edited)
+    solver: EnumProperty(
+        name="Solver",
+        items=ENUM_SOLVER_TYPE,
+        default="DYNG",
+        update=_dangle_value_edited,
+    )
 
     particles: CollectionProperty(type=DANGLE_Particle)
     active_particle_index: IntProperty(
@@ -479,40 +572,48 @@ class DANGLE_DangleNode(bpy.types.PropertyGroup):
         default=1.0,
         min=0.0,
         max=1.0,
+        update=_dangle_value_edited,
     )
     rotate_parent_to_look_at: BoolProperty(
         name="Rotate Parent to Look At",
         default=True,
+        update=_dangle_value_edited,
     )
     look_at_axis: FloatVectorProperty(
         name="Look At Axis",
         size=3,
         default=(1.0, 0.0, 0.0),
         description="REDengine bone-local look-at axis",
+        update=_dangle_value_edited,
     )
     gravity_ws: FloatProperty(
         name="Gravity (WS)",
         default=STANDARD_GRAVITY,
         description="Signed world-space gravity value authored for this node",
+        update=_dangle_value_edited,
     )
     external_force_ws: FloatVectorProperty(
         name="External Force (WS)",
         size=3,
         default=(0.0, 0.0, 0.0),
+        update=_dangle_value_edited,
     )
     parent_rotation_alters_dangle_children: BoolProperty(
         name="Turn Dangle Children",
         description="The parent's rotation turns its dangle children (parentRotationAltersDangleChildren)",
         default=True,
+        update=_dangle_value_edited,
     )
     parent_rotation_alters_non_dangle_children: BoolProperty(
         name="Turn Other Children",
         description="The parent's rotation turns its other children (parentRotationAltersNonDangleChildren)",
         default=True,
+        update=_dangle_value_edited,
     )
     dangle_alters_children: BoolProperty(
         name="Dangle Alters Children",
         default=True,
+        update=_dangle_value_edited,
     )
 
     substep_time: FloatProperty(
@@ -521,6 +622,7 @@ class DANGLE_DangleNode(bpy.types.PropertyGroup):
         min=0.005,
         max=0.1,
         description="Seconds per physics substep for this node",
+        update=_dangle_value_edited,
     )
     solver_iterations: IntProperty(
         name="Solver Iterations",
@@ -528,6 +630,7 @@ class DANGLE_DangleNode(bpy.types.PropertyGroup):
         min=1,
         max=8,
         description="Constraint solver iteration count",
+        update=_dangle_value_edited,
     )
     imported_solver_iterations: IntProperty(
         name="Imported Solver Iterations",
@@ -907,6 +1010,11 @@ class PhysXShapeItem(bpy.types.PropertyGroup):
     is_cooked: bpy.props.BoolProperty(default=False)
     vertex_limit: bpy.props.IntProperty(name="Hull Verts", default=64, min=8, max=256)
 
+    has_filter: bpy.props.BoolProperty(
+        name="Filter",
+        description="Write a collision filter for this shape; off writes none, as many game shapes have",
+        default=True,
+    )
     collision_preset: bpy.props.EnumProperty(
         name="Collision Preset",
         items=get_preset_items,

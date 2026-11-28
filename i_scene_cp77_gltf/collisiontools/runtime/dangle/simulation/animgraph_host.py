@@ -37,6 +37,7 @@ from .....blender.armature_bones import (
     rig_space_contract,
     with_ancestor_bones,
 )
+from .....blender.event_storage import event_payload
 from .....blender.facial.graph import bind_graph, claim_session
 from .....blender.keyframes import get_action_fcurves
 from .....blender.pose import (
@@ -48,8 +49,8 @@ from .....blender.pose import (
     restore_tracks,
 )
 from .....blender.rig_metadata import (
-    load_rig_part_masks,
-    load_rig_part_rotation_ms,
+    rig_part_masks,
+    rig_part_rotation_ms,
     source_rig_part_bindings,
     source_rig_paths,
 )
@@ -201,10 +202,10 @@ class DangleAnimGraphHost:
         return rig_space_contract(self.armature)
 
     def rig_part_masks(self):
-        return load_rig_part_masks(self.armature)
+        return rig_part_masks(self.armature)
 
     def rig_part_rotation_ms(self):
-        return load_rig_part_rotation_ms(self.armature)
+        return rig_part_rotation_ms(self.armature)
 
     def source_rig_paths(self) -> tuple[str, ...]:
         return tuple(source_rig_paths(self.armature))
@@ -263,8 +264,7 @@ class DangleAnimGraphHost:
         )
 
     def clip_events(self, clip: SourceClip):
-        action = clip.handle
-        return action.get("animEvents") if hasattr(action, "get") else None
+        return event_payload(clip.handle)
 
     def _clip_curves(self, clip: SourceClip):
         armature_key = (

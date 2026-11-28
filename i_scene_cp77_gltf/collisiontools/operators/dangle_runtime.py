@@ -26,6 +26,7 @@ from ..runtime.dangle.preview import (
     toggle_graph_tag,
     toggle_preview_tag,
 )
+from ..services.dangles.sync import flush_dangle_edits
 
 _LOG = get_logger(__name__)
 # Seconds between redraws of the graph editor's results while a graph plays.
@@ -59,6 +60,7 @@ class DANGLE_OT_refresh_preview_inputs(bpy.types.Operator):
     bl_options = {"UNDO"}
 
     def execute(self, context):
+        flush_dangle_edits()
         return finish_operator(self, refresh_preview_inputs(context))
 
 
@@ -93,6 +95,8 @@ class _PreviewPlayOperator:
         return prepare_preview(context), None
 
     def execute(self, context):
+        # The preview reads the graph, so edits waiting for it go in first.
+        flush_dangle_edits()
         result, graph = self._start(context)
         if not result.ok:
             return finish_operator(self, result)
@@ -265,6 +269,7 @@ class REDENGINE_OT_graph_preview_refresh_inputs(bpy.types.Operator):
             return finish_operator(
                 self, OperationResult.cancelled("Open a graph first.")
             )
+        flush_dangle_edits()
         return finish_operator(self, refresh_graph_inputs(tree))
 
 

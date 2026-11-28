@@ -10,6 +10,7 @@ from ...assetio.paths import normalize_local_path, split_source_raw_root
 from ...physics.domain.resource_paths import phys_resource_matches
 from ...physics.domain.vehicle.game_data import entity_vehicle_data
 from ..collections import collection_parent_map
+from ..entity.records import entity_depot_path, entity_source_path
 from ..red_transforms import transform_matrix
 from .resources import import_phys_resource
 from .vehicle_chassis import VEHICLE_CHASSIS_SOURCE_KIND, vehicle_chassis_phys_objects
@@ -78,13 +79,13 @@ def adopt_loaded_vehicle_phys(context, rig):
     collection = _entity_collection_for_rig(rig)
     if collection is None:
         return ()
-    entity_source = str(collection.get("cp77_entity_source", "") or "")
+    entity_source = entity_source_path(collection)
     if not entity_source or not os.path.isfile(entity_source):
         return ()
     with DocumentSession() as documents:
         data = entity_vehicle_data(
             documents.payload(entity_source),
-            str(collection.get("depotPath", "") or ""),
+            entity_depot_path(collection),
         )
     if not data.chassis_collision_path:
         return ()
@@ -100,12 +101,12 @@ def vehicle_phys_preflight(context, rig):
     collection = _entity_collection_for_rig(rig)
     if collection is None:
         return None
-    entity_source = str(collection.get("cp77_entity_source", "") or "")
+    entity_source = entity_source_path(collection)
     if not entity_source or not os.path.isfile(entity_source):
         return None
     with DocumentSession() as documents:
         data = entity_vehicle_data(
-            documents.payload(entity_source), str(collection.get("depotPath", "") or "")
+            documents.payload(entity_source), entity_depot_path(collection)
         )
     if not data.chassis_collision_path:
         return None
@@ -142,13 +143,13 @@ def load_vehicle_phys(context, rig, resource, target_collection=None):
     actor_matrix = None
     collection = _entity_collection_for_rig(rig) if rig is not None else None
     entity_source = (
-        str(collection.get("cp77_entity_source", "") or "") if collection else ""
+        entity_source_path(collection)
     )
     if entity_source and os.path.isfile(entity_source):
         with DocumentSession() as documents:
             data = entity_vehicle_data(
                 documents.payload(entity_source),
-                str(collection.get("depotPath", "") or ""),
+                entity_depot_path(collection),
             )
         component_matrix = transform_matrix(data.chassis_local_transform)
         rig_component_matrix = transform_matrix(data.vehicle_rig_local_transform)

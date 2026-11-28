@@ -11,6 +11,7 @@ from ..naming import fit_id_name
 from ..red_transforms import red_quaternion
 from .actors import (
     add_red_collider_to_actor,
+    bind_actor_to_bone,
     create_actor_object,
     register_actor,
     remove_actor_object,
@@ -18,6 +19,20 @@ from .actors import (
 )
 
 _LOG = get_logger(__name__)
+
+
+def _bind_mapped_bone(actor_obj, body, body_name, context, rig=None):
+    mapped = cname_value(body.get("mappedBoneName"), "None")
+    if (
+        mapped
+        and mapped != "None"
+        and not bind_actor_to_bone(actor_obj, mapped, context, rig)
+    ):
+        _LOG.warning(
+            "%s is bound to bone %s, which no armature in the scene has; set the actor's Target Bone to keep it.",
+            body_name,
+            mapped,
+        )
 
 
 def _vector3(value, default=(0.0, 0.0, 0.0)):
@@ -180,6 +195,7 @@ def import_phys_resource(
                 actor_physx.source_phys_body_metadata_json = json.dumps(
                     body_metadata, separators=(",", ":"), sort_keys=True
                 )
+            _bind_mapped_bone(actor_obj, body, body_name, context, rig)
             if rig is not None and actor_matrix is None:
                 constraint = actor_obj.constraints.new("CHILD_OF")
                 constraint.target = rig
@@ -267,6 +283,9 @@ def import_phys_resource_to_actor(resource, target_obj, context):
             px.com_offset = _vector3(transform, tuple(px.com_offset))
 
     register_actor(target_obj, px.actor_type, context)
+    _bind_mapped_bone(
+        target_obj, body, cname_value(body.get("name"), target_obj.name), context
+    )
     body_metadata = _body_source_metadata(body, params)
     if body_metadata and hasattr(px, "source_phys_body_metadata_json"):
         px.source_phys_body_metadata_json = json.dumps(

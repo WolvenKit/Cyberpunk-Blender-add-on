@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ...blender.entity.records import owner_records
 from ...blender.light_channels import rebuild_light_channel_links
 from ...blender.light_preview import BASE_ENERGY_KEY, PREVIEW_AVAILABLE_KEY, set_zone_on
 from ...blender.vehicle_light_preview import (
@@ -19,8 +20,8 @@ _HIGH_BEAM = VEHICLE_GROUP_TYPES[VehicleLightGroup.HIGH_BEAM]
 
 
 def has_vehicle_lights(collection) -> bool:
-    return bool(collection.get("cp77_entity_imported", False)) and bool(
-        collection.get(PREVIEW_AVAILABLE_KEY, False)
+    return bool(collection.get(PREVIEW_AVAILABLE_KEY, False)) and (
+        owner_records(collection) is not None
     )
 
 

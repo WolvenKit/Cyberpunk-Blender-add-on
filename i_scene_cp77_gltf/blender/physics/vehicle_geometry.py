@@ -4,6 +4,7 @@ from collections import deque
 
 from mathutils import Matrix, Quaternion, Vector
 
+from ..entity.records import component_for_object, component_name_of, entity_of
 from .actors import native_shape_definition
 from .vehicle_chassis import vehicle_chassis_phys_objects
 
@@ -156,8 +157,9 @@ def object_targets_rig(obj, rig):
 
 
 def object_attachment_name(obj, rig=None):
-    for key in ("slotName", "cp77_skin_attachment_root_bone"):
-        value = str(obj.get(key, "") or "")
+    found = component_for_object(obj)
+    if found is not None:
+        value = found[1].attach_slot or found[1].skin_root_bone
         if value and value != "None":
             return value
     if rig is not None:
@@ -178,7 +180,7 @@ def entity_collection_for_object(obj, parent_map):
         if pointer in seen:
             continue
         seen.add(pointer)
-        if collection.get("cp77_entity_imported", False):
+        if entity_of(collection) is not None:
             return collection
         pending.extend(parent_map.get(pointer, ()))
     return None
@@ -194,7 +196,7 @@ def body_bounds_objects(objects, rig, wheel_bones):
         label = " ".join(
             (
                 obj.name,
-                str(obj.get("componentName", "") or ""),
+                component_name_of(obj),
                 str(obj.get("sourcePath", "") or ""),
             )
         ).casefold()

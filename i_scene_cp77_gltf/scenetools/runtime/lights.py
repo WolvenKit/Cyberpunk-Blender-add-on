@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import bpy
 from bpy.app.handlers import persistent
 
+from ...blender.entity.records import appearance_name_of
 from ...blender.identity import rna_is_live
 from ...blender.vehicle_light_preview import is_vehicle_light_object
 from ...entity.domain.light_channel_semantics import (
@@ -185,7 +186,7 @@ def _built_index():
     destroyed = {
         obj.as_pointer()
         for collection in collections
-        if is_destroyed_vehicle_appearance(collection.get("appearanceName"))
+        if is_destroyed_vehicle_appearance(appearance_name_of(collection))
         for obj in collection.all_objects
     }
     starts_on_names = tuple(zone_starts_on_property(zone) for zone in range(len(ZONES)))

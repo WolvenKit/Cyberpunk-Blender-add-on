@@ -68,7 +68,10 @@ def draw_actors(layout, px_s):
     row = shape_box.row(align=True)
     row.prop(shape, "physics_material", text="Material: ")
     row = shape_box.row(align=True)
-    row.prop(shape, "collision_preset", text="Filter: ")
+    row.prop(shape, "has_filter", text="")
+    preset = row.row(align=True)
+    preset.enabled = shape.has_filter
+    preset.prop(shape, "collision_preset", text="Filter: ")
 
     shape_box = panel_col.box()
     row = shape_box.row(align=True)

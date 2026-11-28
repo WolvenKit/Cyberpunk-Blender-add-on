@@ -16,7 +16,7 @@ from ...physics.domain.filters import (
 )
 from ...physics.model.collision_layers import COLLISION_PRESETS
 from ...physics.model.materials import get_mat_data, resolve_physics_material_name
-from ...physics.model.resource import cooked_data_signature
+from ..armature_bones import resolve_data_bone
 from ..transactions import track_created_datablock
 from .bridge_session import require_initialized_bridge
 
@@ -388,6 +388,26 @@ def add_shape_to_actor(
     return shape_item
 
 
+def bind_actor_to_bone(obj, bone_name, context, rig=None) -> bool:
+    """Set the actor's Target Bone to bone_name on rig, else on the one armature in the scene that has it"""
+    candidates = (rig,) if rig is not None else tuple(context.scene.objects)
+    holders = [
+        armature
+        for armature in candidates
+        if armature.type == "ARMATURE"
+        and resolve_data_bone(armature, bone_name) is not None
+    ]
+    item = next(
+        (item for item in context.scene.physx.actors if item.obj_ref == obj), None
+    )
+    if len(holders) != 1 or item is None:
+        return False
+    item.use_bone_parent = True
+    item.parent_armature = holders[0].name
+    item.target_bone = resolve_data_bone(holders[0], bone_name).name
+    return True
+
+
 def create_actor_object(
     name,
     collection,
@@ -496,7 +516,7 @@ def remove_actor_object(obj, context=None):
         bpy.data.objects.remove(obj, do_unlink=True)
 
 
-def _shape_source_metadata(collider_data, shape_item=None):
+def _shape_source_metadata(collider_data):
     if not isinstance(collider_data, dict):
         return {}
     metadata = {}
@@ -510,35 +530,12 @@ def _shape_source_metadata(collider_data, shape_item=None):
     ):
         if key in collider_data:
             metadata[key] = collider_data[key]
-    if "filterData" in collider_data and collider_data.get("filterData") is None:
-        metadata["filterDataWasNull"] = True
     local_to_body = collider_data.get("localToBody")
     if isinstance(local_to_body, dict):
         position = local_to_body.get("position")
         if isinstance(position, dict) and "W" in position:
             metadata["localPositionW"] = position["W"]
 
-    collider_type = collider_data.get("$type")
-    if collider_type in {
-        "physicsColliderConvex",
-        "physicsColliderMesh",
-        "physicsColliderTriangleMesh",
-    }:
-        geometry = {}
-        for key in (
-            "compiledGeometryBuffer",
-            "indexBuffer",
-            "polygonVertices",
-            "vertices",
-        ):
-            if key in collider_data:
-                geometry[key] = collider_data[key]
-        if geometry:
-            metadata["sourceGeometry"] = geometry
-            if shape_item is not None:
-                metadata["sourceCookedDataSignature"] = cooked_data_signature(
-                    getattr(shape_item, "cooked_data", "")
-                )
     return metadata
 
 
@@ -571,8 +568,9 @@ def add_red_collider_to_actor(
         context=context,
         filter_data=filter_data or collider_data.get("filterData"),
     )
-    metadata = _shape_source_metadata(collider_data, shape_item)
-    if metadata.get("filterDataWasNull"):
+    metadata = _shape_source_metadata(collider_data)
+    if "filterData" in collider_data and collider_data.get("filterData") is None:
+        shape_item.has_filter = False
         shape_item.filter_source_preset = "None"
         shape_item.filter_source_sim_group = "0"
         shape_item.filter_source_sim_target = "0"
