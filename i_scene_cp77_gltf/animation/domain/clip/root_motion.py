@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 
 from ....bartmoss.curve import sample_frame_grid
+from ....bartmoss.matrix import RIGID_TOLERANCE
 from ....bartmoss.quaternion import (
     continuous_wxyz,
     matrix_from_xyzw,
@@ -31,6 +32,16 @@ def motion_frame_sequence(start, end, step=1, key_frames=()):
     return sample_frame_grid(float(start) / step, float(end) / step, keys / step) * step
 
 
+def _holds_as_trs(matrices, locations, rotations, scales):
+    """Whether translation, rotation and scale rebuild matrices, allowing the float noise game clips sample with"""
+    return np.allclose(
+        matrices,
+        compose_matrices(locations, rotations, scales),
+        rtol=RIGID_TOLERANCE,
+        atol=RIGID_TOLERANCE,
+    )
+
+
 def extract_motion_matrices(
     source_matrices, *, translation_axes=(True, True, True), rotation_mode="YAW"
 ):
@@ -42,9 +53,7 @@ def extract_motion_matrices(
     positions, rotations, scales = decompose_matrices(matrices)
     if np.any(scales <= 1e-8):
         raise ValueError("The motion source has mirrored or singular scale.")
-    if not np.allclose(
-        matrices, compose_matrices(positions, rotations, scales), rtol=1e-5, atol=1e-6
-    ):
+    if not _holds_as_trs(matrices, positions, rotations, scales):
         raise ValueError("The motion source contains shear or a non-affine transform.")
     motion = np.broadcast_to(np.eye(4), matrices.shape).copy()
     if rotation_mode != "NONE":
@@ -77,9 +86,8 @@ def matrix_pose_samples(bone_name, matrices):
     if not np.all(np.isfinite(matrices)):
         raise ValueError(f"Bone {bone_name!r} has non-finite motion transforms.")
     locations, rotations, scales = decompose_matrices(matrices)
-    reconstructed = compose_matrices(locations, rotations, scales)
-    if np.any(np.abs(scales) <= 1e-8) or not np.allclose(
-        matrices, reconstructed, rtol=1e-5, atol=1e-6
+    if np.any(np.abs(scales) <= 1e-8) or not _holds_as_trs(
+        matrices, locations, rotations, scales
     ):
         raise ValueError(
             f"Bone {bone_name!r} requires a singular or sheared pose that cannot be keyed as TRS."
@@ -135,7 +143,7 @@ ROOT_MOTION_EXPORT_ITEMS = (
     (
         "DISABLED",
         "Disable Root Motion",
-        "Remove native root motion when WolvenKit imports these clips; keep root-bone animation as regular transforms",
+        "Remove native root motion when WolvenKit imports these clips; Root keys stay in the clip but the game doesn't show them",
     ),
 )
 
@@ -363,7 +371,7 @@ def root_motion_reference(
     source_rest=None,
     source_rest_contract: str = "",
 ):
-    """(reference_from_pose, neutral_reference) mapping the root bone's model matrix to motion space"""
+    """The root bone's change of frame from its rest to the source rest, and its model matrix under identity motion"""
     rest = np.asarray(rest, dtype=np.float64)
     if not names:
         return np.eye(4), rest
@@ -397,10 +405,11 @@ def root_motion_reference(
             raise ValueError(
                 "Root motion requires rigid, orientation-preserving root rest transforms."
             )
-    reference_from_pose = reference_rest @ np.linalg.inv(rest)
+    # The rests differ in the bone's own frame, so the change applies on the bone side.
+    pose_to_reference = np.linalg.inv(rest) @ reference_rest
     # The root bone's Blender model matrix when its glTF model transform is identity.
     neutral_reference = gltf_relative_to_blender(np.eye(4), is_root=True)
-    return reference_from_pose, neutral_reference
+    return pose_to_reference, neutral_reference
 
 
 def root_motion_samples(
@@ -408,7 +417,7 @@ def root_motion_samples(
     root_rest,
     child_rests,
     sampled,
-    reference_from_pose,
+    pose_to_reference,
     neutral_reference,
     *,
     source_name,
@@ -425,10 +434,10 @@ def root_motion_samples(
     if not np.allclose(root_state.scales, 1.0, atol=1e-5):
         raise ValueError("Root motion requires unit root scale.")
     existing_motion = (
-        reference_from_pose @ sampled[root_name] @ np.linalg.inv(neutral_reference)
+        sampled[root_name] @ pose_to_reference @ np.linalg.inv(neutral_reference)
     )
     if operation == "extract":
-        source_reference = reference_from_pose @ sampled[source_name]
+        source_reference = sampled[source_name] @ pose_to_reference
         motion = extract_motion_matrices(
             source_reference,
             translation_axes=translation_axes,
@@ -455,7 +464,7 @@ def root_motion_samples(
             rotation_mode=rotation_mode,
             **edit_options,
         )
-    new_root = np.linalg.solve(reference_from_pose, motion @ neutral_reference)
+    new_root = motion @ neutral_reference @ np.linalg.inv(pose_to_reference)
     samples = [matrix_pose_samples(root_name, np.linalg.solve(root_rest, new_root))]
     for child_name, child_rest in child_rests:
         basis = compensated_child_basis(

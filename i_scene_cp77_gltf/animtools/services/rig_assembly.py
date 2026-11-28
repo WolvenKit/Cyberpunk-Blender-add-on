@@ -9,11 +9,15 @@ from ...animation.domain.rig.assembly import (
     part_path_key,
 )
 from ...blender.animation_context import track_id_properties
+from ...blender.entity.records import entity_for_rig, entity_record
 from ...blender.operator_results import OperationResult
 from ...blender.rig_metadata import metarig_part_ledger, record_metarig_user_edit
 from ...blender.transactions import transactional
 from ...core.log import get_logger
-from ...importers.entity.rigs import reconcile_existing_metarig_parts
+from ...importers.entity.rigs import (
+    reconcile_entity_rig,
+    reconcile_existing_metarig_parts,
+)
 from ..runtime.read_models import metarig_ledger_signature_for
 
 _LOG = get_logger(__name__)
@@ -78,8 +82,13 @@ def _reconcile(context, target, ledger, edit):
     before = {bone.name for bone in target.data.bones}
     track_id_properties(target, label="MetaRig part edit")
     record_metarig_user_edit(target, **edit)
+    entity = entity_for_rig(target)
     try:
-        reconcile_existing_metarig_parts(target, sources)
+        if entity is not None:
+            # An entity's armature carries the entity's parts and its shown appearance's.
+            reconcile_entity_rig(entity, entity_record(entity).shown)
+        else:
+            reconcile_existing_metarig_parts(target, sources)
     except Exception as error:
         _LOG.error(
             "MetaRig update failed on '%s': %s: %s",

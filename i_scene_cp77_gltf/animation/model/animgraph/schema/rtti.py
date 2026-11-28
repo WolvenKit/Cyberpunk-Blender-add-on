@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..constants import ANIM_NODE_PREFIX
-from . import defaults, enums, registry
+from . import defaults, enums, registry, serialized_fields
 from .type_utils import unwrap_indirect_type
 
 VARIADIC_AUTHORING_SEED = 2
@@ -191,19 +191,26 @@ def property_definitions(name_or_short: str) -> tuple[PropertyDef, ...]:
             continue
         hidden = registry.is_hidden_field(name) or bool(prop.get("hidden", False))
         is_link = registry.is_link_type(ptype)
-        if hidden or is_link:
+        if (
+            hidden
+            or is_link
+            or defaults.is_nonserialized_property(prop)
+            or not serialized_fields.accepts(red_type, name)
+        ):
             continue
         kind, red_type_hint, enum_type, is_flags, element_type = (
             property_kind_from_type(
                 ptype, field_name=name, parent_type=red_type, json_path=name, value=None
             )
         )
-        default = (
+        default = defaults.wolvenkit_value(
+            red_type,
+            name,
             prop["default"]
             if "default" in prop
             else defaults.schema_default_value(
                 ptype, field_name=name, parent_type=red_type
-            )
+            ),
         )
         defs.append(
             PropertyDef(

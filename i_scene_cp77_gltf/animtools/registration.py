@@ -60,6 +60,10 @@ from .operators.animgraph.pose_preview import POSE_PREVIEW_OPERATOR_CLASSES
 from .operators.animgraph.rig_part import REDENGINE_OT_bind_rig_part
 from .operators.animgraph.state_machine import STATE_MACHINE_CLASSES
 from .operators.animgraph.validation import REDENGINE_OT_validate_graph
+from .operators.animgraph.variables import (
+    REDENGINE_OT_add_variable,
+    REDENGINE_OT_remove_variable,
+)
 from .operators.events import EVENT_OPERATOR_CLASSES
 from .operators.facial import FACIAL_OPERATOR_CLASSES
 from .operators.jali import JALI_OPERATOR_CLASSES
@@ -144,6 +148,8 @@ ANIMGRAPH_CLASSES = (
     REDENGINE_PT_inputs,
     REDENGINE_PT_graph_validator,
     REDENGINE_OT_bind_rig_part,
+    REDENGINE_OT_add_variable,
+    REDENGINE_OT_remove_variable,
     REDENGINE_OT_export_animgraph,
     REDENGINE_PT_dangle_bridge,
     REDENGINE_OT_validate_graph,

@@ -1205,6 +1205,16 @@ def encode_node_properties(owner: Any) -> dict:
     return result
 
 
+def set_node_property(owner, key: str, value: Any) -> bool:
+    """Write value into owner's key property, keeping its kind; False when owner has no such property"""
+    item = property_by_key(owner, key)
+    if item is None:
+        return False
+    item.raw_json = _safe_json_dumps(value)
+    _decode_into_property(item, value, red_type_hint=item.red_type or None)
+    return True
+
+
 def property_by_key(owner, key: str):
     props = getattr(owner, "red_properties", None)
     if not props:

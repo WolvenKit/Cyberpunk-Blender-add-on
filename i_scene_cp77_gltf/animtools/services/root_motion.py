@@ -11,12 +11,9 @@ from ...animation.domain.clip.root_motion import (
     root_motion_reference,
     root_motion_samples,
 )
-from ...animation.model.clip.metadata import FPS, SOURCE_CHANNELS_SNAPSHOT_KEY
 from ...blender.action_metadata import (
     action_frame_range,
-    load_json_snapshot,
     resolve_action_binding,
-    store_json_snapshot,
 )
 from ...blender.animation_context import (
     active_armature,
@@ -168,7 +165,7 @@ def _validate_setup(armature, request, operation):
 def _root_reference(action, armature, root):
     binding = resolve_action_binding(action, armature)
     names = tuple(str(name) for name in binding.skin.get("boneNames", ()))
-    reference_from_pose, neutral_reference = root_motion_reference(
+    pose_to_reference, neutral_reference = root_motion_reference(
         np.asarray(root.bone.matrix_local, dtype=np.float64),
         names,
         root_name=root.name,
@@ -178,26 +175,7 @@ def _root_reference(action, armature, root):
         source_rest=binding.source_rest,
         source_rest_contract=SOURCE_REST_SPACE_CONTRACT,
     )
-    return reference_from_pose, neutral_reference, binding
-
-
-def _invalidate_source_channels(action, armature, binding, affected):
-    snapshot = load_json_snapshot(action, SOURCE_CHANNELS_SNAPSHOT_KEY)
-    if not snapshot:
-        return
-    names = tuple(str(name) for name in binding.skin.get("boneNames", ()))
-    changed = {bone.name for bone in affected}
-    indices = {
-        index
-        for index, name in enumerate(names)
-        if target_bone_name(armature, name) in changed
-    }
-    snapshot["channels"] = [
-        channel
-        for channel in snapshot.get("channels", ())
-        if int(channel.get("jointIndex", -1)) not in indices
-    ]
-    store_json_snapshot(action, SOURCE_CHANNELS_SNAPSHOT_KEY, snapshot)
+    return pose_to_reference, neutral_reference, binding
 
 
 def _motion_report(details) -> str:
@@ -238,7 +216,7 @@ def run_root_motion(context, armature, request, start, end, operation, options=N
         root, source, affected, subtree_paths = _validate_setup(
             armature, request, operation
         )
-        reference_from_pose, neutral_reference, binding = _root_reference(
+        pose_to_reference, neutral_reference, _binding = _root_reference(
             action, armature, root
         )
         paths = _transform_paths(affected)
@@ -294,7 +272,7 @@ def run_root_motion(context, armature, request, start, end, operation, options=N
                 for child in affected[1:]
             ),
             sampled,
-            reference_from_pose,
+            pose_to_reference,
             neutral_reference,
             source_name=source.name if source is not None else "",
             translation_axes=request.translation_axes,
@@ -327,9 +305,6 @@ def run_root_motion(context, armature, request, start, end, operation, options=N
             write_pose_bone_samples(
                 action, armature, frames, samples, interpolation="LINEAR"
             )
-            action["cp77_direct_anim_duration_seconds"] = float(end - start) / FPS
-            action["cp77_direct_anim_frame_count"] = int(np.ceil(end - start)) + 1
-            _invalidate_source_channels(action, armature, binding, affected)
         action["rootMotionType"] = output_type
         context.view_layer.update()
         restore_context()

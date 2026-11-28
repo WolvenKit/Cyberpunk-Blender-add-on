@@ -29,8 +29,3 @@ class REDENGINE_PT_dangle_bridge(bpy.types.Panel):
         row = layout.row(align=True)
         if can_return_to_editor(context):
             row.operator("dangle.switch_to_editor", icon="VIEW3D", text="Editor View")
-
-        sync_row = layout.row(align=True)
-        sync_row.operator(
-            "dangle.push_to_editor", icon="FILE_REFRESH", text="Resync Editor"
-        )

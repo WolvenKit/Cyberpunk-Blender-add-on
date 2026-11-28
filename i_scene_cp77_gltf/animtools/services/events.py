@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from ...blender.animation_context import active_action
-from ...blender.event_markers import (
-    generated_event_marker_keys,
-    sync_markers_from_events,
-)
+from ...blender.event_markers import sync_markers_from_events, user_markers
 from ...blender.operator_results import OperationResult
+
+# Set while a service fills several events, so each property change does not rebuild the markers mid-way.
+_MARKER_SYNC_PAUSED = []
 
 
 def _selected_event(action):
@@ -37,6 +37,8 @@ def _remove_active(owner, items_name: str, index_name: str) -> bool:
 
 def event_changed(context) -> None:
     """Keep the active action's generated pose markers in step with an edited event"""
+    if _MARKER_SYNC_PAUSED:
+        return
     action = active_action(context)
     if action is not None:
         sync_markers_from_events(action)
@@ -97,19 +99,24 @@ def sync_markers(action) -> OperationResult:
 def add_events_from_markers(action) -> OperationResult:
     if action is None:
         return OperationResult.cancelled()
-    count = 0
-    generated = generated_event_marker_keys(action)
-    for marker in action.pose_markers:
-        if (str(marker.name), int(marker.frame)) in generated:
-            continue
-        event = action.cp77_anim_events.add()
-        event.event_type = "Simple"
-        event.event_name = marker.name
-        event.start_frame = marker.frame
-        count += 1
-    if count:
+    existing = {
+        (str(event.event_name), int(event.start_frame))
+        for event in action.cp77_anim_events
+    }
+    markers = [key for key in user_markers(action) if key not in existing]
+    _MARKER_SYNC_PAUSED.append(action)
+    try:
+        for name, frame in markers:
+            event = action.cp77_anim_events.add()
+            event.event_type = "Simple"
+            event.event_name = name
+            event.start_frame = frame
+    finally:
+        _MARKER_SYNC_PAUSED.pop()
+    if markers:
         action.cp77_anim_events_index = len(action.cp77_anim_events) - 1
-    return OperationResult.finished(f"Created {count} events from markers")
+        sync_markers_from_events(action)
+    return OperationResult.finished(f"Created {len(markers)} events from markers")
 
 
 def add_switch(action) -> OperationResult:

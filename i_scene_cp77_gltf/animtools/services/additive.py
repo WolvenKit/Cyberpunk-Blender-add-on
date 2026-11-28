@@ -27,7 +27,7 @@ from ...blender.identity import rna_is_live
 from ...blender.keyframes import action_slot_identity, assign_action_with_slot
 from ...blender.operator_results import OperationResult
 from ...blender.pose import capture_tracks, reset_pose_bones
-from ...blender.rig_metadata import load_rig_part_masks, source_rig_paths
+from ...blender.rig_metadata import rig_part_masks, source_rig_paths
 from ...blender.tracks import reference_track_values
 from ...blender.transactions import transactional
 from ...core.log import get_logger
@@ -98,7 +98,7 @@ class _SourceRigs:
 def _mask_weights(armature, mask_name: str):
     if not mask_name:
         return None, None
-    masks = load_rig_part_masks(armature)
+    masks = rig_part_masks(armature)
     if mask_name not in masks:
         return (
             None,

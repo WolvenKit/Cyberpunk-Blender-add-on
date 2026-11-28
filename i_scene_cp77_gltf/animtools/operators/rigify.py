@@ -10,7 +10,14 @@ from bpy.types import Operator, PropertyGroup
 from ...blender.operator_results import execute_operation
 from ...core.log import get_logger
 from ...core.notifications import report
-from ..model.requests import BAKE_RANGE_ACTION, BAKE_RANGE_MANUAL, BAKE_RANGE_SCENE
+from ..model.requests import (
+    BAKE_RANGE_ACTION,
+    BAKE_RANGE_MANUAL,
+    BAKE_RANGE_SCENE,
+    ROOT_TRAVEL_IN_PLACE,
+    ROOT_TRAVEL_POSE,
+    ROOT_TRAVEL_ROOT_MOTION,
+)
 from ..services import rigify
 
 _LOG = get_logger(__name__)
@@ -176,6 +183,28 @@ class CP77_OT_BakeRigifyToSource(_RigifyBakeOperator, Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     actions: CollectionProperty(type=CP77RigifyBakeAction, options={"SKIP_SAVE"})
+    root_travel: EnumProperty(
+        name="Root Travel",
+        description="Where the travel of Rigify's root control goes",
+        items=[
+            (
+                ROOT_TRAVEL_IN_PLACE,
+                "Make In Place",
+                "Leave the root control's travel out, so the clip plays in place",
+            ),
+            (
+                ROOT_TRAVEL_POSE,
+                "Bake Into Pose",
+                "Move the hips with the root control, the Root staying still",
+            ),
+            (
+                ROOT_TRAVEL_ROOT_MOTION,
+                "Root Motion",
+                "Move the Root with the root control and export it as root motion",
+            ),
+        ],
+        default=ROOT_TRAVEL_IN_PLACE,
+    )
 
     defaults = staticmethod(rigify.bake_defaults)
     label = "Rigify bake"
@@ -206,6 +235,7 @@ class CP77_OT_BakeRigifyToSource(_RigifyBakeOperator, Operator):
             column = box.column(align=True)
             for item in self.actions:
                 column.prop(item, "bake", text=item.action_name, icon="ACTION")
+        layout.prop(self, "root_travel")
 
     def execute(self, context):
         actions = self._chosen()
@@ -224,6 +254,7 @@ class CP77_OT_BakeRigifyToSource(_RigifyBakeOperator, Operator):
             frame_start=self.frame_start,
             frame_end=self.frame_end,
             step=self.step,
+            root_travel=self.root_travel,
         )
 
 

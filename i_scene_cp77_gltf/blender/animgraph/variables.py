@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -11,9 +13,11 @@ from ...animation.domain.animgraph.variable import (
 )
 from ...animation.model.animgraph.constants import ANIM_NODE_PREFIX, ANIMGRAPH_TREE_ID
 from ...assetio.values import cname_text, coerce_float, coerce_int, json_text
+from ...bartmoss.quaternion import xyzw_from_yaw_pitch_roll
 from ...core.log import get_logger, log_once
 from .property_codec import encode_node_property, property_by_key
 from .rig_binding import bound_armature, root_tree_for
+from .sm_model import new_handle_id
 
 _LOG = get_logger(__name__)
 
@@ -162,13 +166,87 @@ def set_variable_from_json(
     elif var_type == "Quaternion":
         for i, v in enumerate(_vector(default, ("i", "j", "k", "r"), (0, 0, 0, 1))):
             slot.default_vector[i] = v
-        for i, v in enumerate(_vector(value, ("i", "j", "k", "r"), (0, 0, 0, 1))):
-            slot.current_vector[i] = v
+        # A quaternion variable's value is stored as its yaw, pitch and roll, in degrees.
+        current = xyzw_from_yaw_pitch_roll(
+            *(
+                math.radians(coerce_float(inner.get(key), unwrap=False))
+                for key in ("yaw", "pitch", "roll")
+            )
+        )
+        for i, v in enumerate(current):
+            slot.current_vector[i] = float(v)
     elif var_type == "Transform":
         pass
 
     slot.default_value = variable_value_text(slot, current=False)
     slot.current_value = variable_value_text(slot, current=True)
+
+
+_IDENTITY_TRANSFORM = {
+    "$type": "QsTransform",
+    "Translation": {"$type": "Vector4", "X": 0.0, "Y": 0.0, "Z": 0.0, "W": 1.0},
+    "Rotation": {"$type": "Quaternion", "i": 0.0, "j": 0.0, "k": 0.0, "r": 1.0},
+    "Scale": {"$type": "Vector4", "X": 1.0, "Y": 1.0, "Z": 1.0, "W": 1.0},
+}
+
+# The values a fresh WolvenKit variable of each type holds; min and max stay out, so the preview isn't clamped to 0.
+_NEW_VARIABLE_VALUES = {
+    "Bool": {"default": 0, "value": 0},
+    "Int": {"default": 0, "value": 0},
+    "Float": {"default": 0.0, "value": 0.0},
+    "Vector": {
+        "default": {"$type": "Vector4", "X": 0.0, "Y": 0.0, "Z": 0.0, "W": 1.0},
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "w": 1.0,
+    },
+    "Quaternion": {
+        "default": {"$type": "Quaternion", "i": 0.0, "j": 0.0, "k": 0.0, "r": 1.0},
+        "roll": 0.0,
+        "pitch": 0.0,
+        "yaw": 0.0,
+    },
+    "Transform": {"default": _IDENTITY_TRANSFORM, "value": _IDENTITY_TRANSFORM},
+}
+
+
+def declare_variable(root_tree: bpy.types.NodeTree, var_type: str) -> Any:
+    """A new var_type variable declared on the graph, named apart from the others of its type"""
+    taken = {
+        str(var.name) for var in root_tree.variables if str(var.var_type) == var_type
+    }
+    stem = f"new_{var_type.lower()}"
+    name = next(
+        candidate
+        for index in range(len(taken) + 1)
+        if (candidate := stem if index == 0 else f"{stem}_{index}") not in taken
+    )
+    inner = {
+        "$type": f"animAnimVariable{var_type}",
+        "name": {"$type": "CName", "$storage": "string", "$value": name},
+        **copy.deepcopy(_NEW_VARIABLE_VALUES[var_type]),
+    }
+    slot = root_tree.variables.add()
+    set_variable_from_json(
+        slot, var_type, inner, {"HandleId": new_handle_id(), "Data": inner}
+    )
+    bind_all_variables(root_tree)
+    return slot
+
+
+def remove_variable(root_tree: bpy.types.NodeTree, index: int) -> None:
+    """Remove the graph's index-th variable declaration, unless nodes still read it"""
+    bind_all_variables(root_tree)
+    var = root_tree.variables[index]
+    readers = int(var.consumer_count)
+    if readers:
+        raise ValueError(
+            f"{var.name} is read by {readers} node{'s' if readers != 1 else ''}; "
+            "remove them or point them at another variable first"
+        )
+    root_tree.variables.remove(index)
+    bind_all_variables(root_tree)
 
 
 def sync_variable_summary(slot: Any) -> None:

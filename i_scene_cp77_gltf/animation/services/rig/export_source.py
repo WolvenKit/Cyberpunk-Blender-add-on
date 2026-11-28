@@ -6,12 +6,7 @@ from functools import lru_cache
 import numpy as np
 
 from ....assetio.documents import DocumentSession, file_identity
-from ....assetio.paths import (
-    is_local_absolute,
-    split_source_raw_root,
-    split_source_tree_root,
-    strip_json_suffix,
-)
+from ....assetio.headers import archive_depot_path
 from ....assetio.transform_values import parse_wkit_trs
 from ....bartmoss.hierarchy import local_matrices_to_model, model_matrices_to_local
 from ....bartmoss.trs import compose_matrices_wxyz
@@ -37,24 +32,6 @@ class AnimationRigExportSource:
             "boneParentIndexes": list(self.parent_indices),
             "trackNames": list(self.track_names),
         }
-
-
-def _archive_rig_path(source_path: str, source_document: dict | None) -> str:
-    header = (
-        source_document.get("Header", {}) if isinstance(source_document, dict) else {}
-    )
-    value = str(header.get("ArchiveFileName", "") or "")
-    if value and not is_local_absolute(value):
-        return strip_json_suffix(value)
-    if value:
-        _archive_root, depot_path = split_source_tree_root(value, "archive")
-        if depot_path:
-            return strip_json_suffix(depot_path.replace("/", "\\"))
-    if source_path and not is_local_absolute(source_path):
-        # A bundled rig's part path is already relative to the depot.
-        return strip_json_suffix(str(source_path).replace("/", "\\"))
-    _root, relative = split_source_raw_root(source_path)
-    return strip_json_suffix(str(relative or value or source_path).replace("/", "\\"))
 
 
 def load_animation_rig_export_source(source_path: str) -> AnimationRigExportSource:
@@ -146,7 +123,7 @@ def _animation_rig_export_source(source_path: str) -> AnimationRigExportSource:
     }
     return AnimationRigExportSource(
         source_path=source_path,
-        rig_path=_archive_rig_path(source_path, rig_data.source_document),
+        rig_path=archive_depot_path(source_path, rig_data.source_document),
         bone_names=bone_names,
         parent_indices=parent_indices,
         track_names=track_names,

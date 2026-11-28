@@ -4,7 +4,10 @@ import math
 from collections.abc import Mapping
 
 from ....bartmoss.qs_transform import QsTransform
-from ....bartmoss.quaternion import multiply_unit_scalar_xyzw, xyzw_from_euler_xyz
+from ....bartmoss.quaternion import (
+    multiply_unit_scalar_xyzw,
+    xyzw_from_yaw_pitch_roll,
+)
 from ...model.animgraph.indices import index_name
 
 PREDICTIVE_LOOK_AT_TRACKS = (
@@ -24,10 +27,10 @@ def apply_predictive_look_at_rotation(
     pitch = float(tracks[PREDICTIVE_LOOK_AT_TRACKS[0]])
     roll = float(tracks[PREDICTIVE_LOOK_AT_TRACKS[1]])
     yaw = float(tracks[PREDICTIVE_LOOK_AT_TRACKS[2]])
-    additional = xyzw_from_euler_xyz(
-        math.radians(roll),
+    additional = xyzw_from_yaw_pitch_roll(
         math.radians(yaw),
         math.radians(pitch),
+        math.radians(roll),
     )
     rotation = multiply_unit_scalar_xyzw(additional, trajectory.rotation_xyzw)
     return QsTransform.from_components(

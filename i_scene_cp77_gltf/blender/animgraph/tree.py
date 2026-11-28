@@ -1,23 +1,11 @@
 import bpy
 
 from . import sm_links, sm_records
+from .change_hooks import TREE_CHANGED, notify_change
 from .preview_settings import REDengine_GraphPreviewSettings
 from .properties import REDengine_AnimFeature, REDengine_AnimVariable
 from .rig_binding import armature_poll
 from .variables import bind_all_variables
-
-# Callbacks run on every AnimGraph tree update; tool layers register theirs when they register.
-_TREE_CHANGE_HOOKS = []
-
-
-def register_tree_change_hook(callback) -> None:
-    if callback not in _TREE_CHANGE_HOOKS:
-        _TREE_CHANGE_HOOKS.append(callback)
-
-
-def unregister_tree_change_hook(callback) -> None:
-    while callback in _TREE_CHANGE_HOOKS:
-        _TREE_CHANGE_HOOKS.remove(callback)
 
 
 def _on_bound_armature_updated(tree, context):
@@ -104,11 +92,7 @@ class REDengine_AnimGraphTree(bpy.types.NodeTree):
             sm_links.schedule_consume(self)
         except (ReferenceError, RuntimeError, TypeError, ValueError):
             pass
-        for callback in tuple(_TREE_CHANGE_HOOKS):
-            try:
-                callback(self)
-            except (ReferenceError, RuntimeError, TypeError, ValueError):
-                return
+        notify_change(TREE_CHANGED, self)
 
     @classmethod
     def poll(cls, context):

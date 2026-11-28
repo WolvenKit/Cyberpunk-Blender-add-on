@@ -20,6 +20,7 @@ from ...animation.model.dangle.editor import (
     strand_and_index,
     strand_sort_key,
 )
+from ...animation.model.animgraph.schema import serialized_fields
 from ...assetio import animgraph_json as json_io
 from ...core.log import get_logger
 from .categories import NODE_CATEGORY_COLORS
@@ -152,14 +153,20 @@ def _set_editor_extra(owner, **values: Any) -> None:
 
 
 def _add_payload_properties(
-    node: bpy.types.Node, payload: dict, *, skip: Iterable[str] = ()
+    node: bpy.types.Node, payload: dict, *, skip: Iterable[str] = (), prefix: str = ""
 ) -> None:
     clear_node_properties(node)
     skip_set = {"$type", *skip}
     for key, value in payload.items():
         if key in skip_set:
             continue
-        add_node_property(node, key, value, json_path=key)
+        add_node_property(
+            node,
+            key,
+            value,
+            json_path=f"{prefix}{key}",
+            red_type_hint=serialized_fields.field_type(payload.get("$type", ""), key),
+        )
 
 
 def _add_particle_properties(
@@ -212,23 +219,16 @@ def _add_particle_properties(
         "isDebugEnabled",
     ]
     used = {"$type", "bone"}
-    for key in preferred:
-        if key in payload:
-            add_node_property(
-                node,
-                key,
-                payload[key],
-                json_path=f"particlesContainer.particles[{source_index}].{key}",
-            )
-            used.add(key)
-    for key, value in payload.items():
-        if key in used:
-            continue
+    ordered = [key for key in preferred if key in payload] + [
+        key for key in payload if key not in preferred and key not in used
+    ]
+    for key in ordered:
         add_node_property(
             node,
             key,
-            value,
+            payload[key],
             json_path=f"particlesContainer.particles[{source_index}].{key}",
+            red_type_hint=serialized_fields.field_type("animDyngParticle", key),
         )
 
 
@@ -668,7 +668,11 @@ def create_dangle_editor_subgraphs(
                 if key in {"$type", "coneAttachmentBone", "constrainedBone"}:
                     continue
                 add_node_property(
-                    cone_node, key, value, json_path=f"{field_path}.Data.{key}"
+                    cone_node,
+                    key,
+                    value,
+                    json_path=f"{field_path}.Data.{key}",
+                    red_type_hint=serialized_fields.field_type(ctype, key),
                 )
             _set_editor_extra(
                 cone_node,
@@ -794,8 +798,16 @@ def create_dangle_editor_subgraphs(
             label=f"Rounded Shape: {bone}",
             color_key="Value",
         )
-        _add_payload_properties(node, shape, skip={"bone"})
-        add_node_property(node, "bone", bone, json_path="bone.name", label="Bone")
+        _add_payload_properties(
+            node, shape, skip={"bone"}, prefix=f"collisionRoundedShapes[{index}]."
+        )
+        add_node_property(
+            node,
+            "bone",
+            bone,
+            json_path=f"collisionRoundedShapes[{index}].bone.name",
+            label="Bone",
+        )
         out = _add_editor_output(
             node, "Object", handle=handle, semantics="editor_collision_shape"
         )

@@ -22,7 +22,6 @@ class TrackBinding:
 
 @dataclass(frozen=True)
 class ActionBinding:
-    extras: dict
     skin: dict
     source_rest: dict
     tracks: TrackBinding

@@ -928,6 +928,3 @@ def scaffold_state_machine(sm_node) -> None:
     sm_node.red_sm_records = True
     state = add_state(sm_node)
     set_default_state(sm_node, state)
-    for node in tree.nodes:
-        if node.bl_idname == "NodeGroupOutput":
-            _place_right_of(node, [state])

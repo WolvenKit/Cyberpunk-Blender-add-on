@@ -167,3 +167,17 @@ def allocate_owned_handle_ids(
 
 def allocate_owned_handle_id(node: Any) -> str:
     return allocate_owned_handle_ids(node, 1)[0]
+
+
+def owned_handle_allocator(node: Any):
+    """A callable giving a handle id no data of node's graph holds, a new one each call"""
+    following: list[int] = []
+
+    def allocate() -> str:
+        if not following:
+            used = used_handle_ids(node)
+            following.append(max(used) + 1 if used else 1)
+        following[0] += 1
+        return str(following[0] - 1)
+
+    return allocate

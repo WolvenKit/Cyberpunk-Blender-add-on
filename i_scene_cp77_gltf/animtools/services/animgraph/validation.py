@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ....animation.model.animgraph.schema import serialized_fields
 from ....blender.animgraph import index as graph_index
 from ....blender.animgraph import rig_binding
 from ....blender.animgraph.pose_nodes import register_default_handlers
@@ -87,14 +88,19 @@ def _roundtrip_stage(root: Any) -> dict:
 
 def _export_stage(root: Any, payload: dict[str, Any] | None = None) -> dict:
     try:
+        numbered = {}
         generated = (
             payload
             if isinstance(payload, dict)
-            else root_export.encode_wolvenkit_json(root)
+            else root_export.encode_wolvenkit_json(root, handle_map=numbered)
         )
-        audit = export_audit.export_reversal_audit_for_payload(root, generated)
+        audit = export_audit.export_reversal_audit_for_payload(
+            root, generated, numbered
+        )
         counters = dict(audit.get("counters", {}) or {})
-        blocking = list(audit.get("blocking", []) or [])
+        blocking = list(audit.get("blocking", []) or []) + serialized_fields.problems(
+            generated
+        )
         warnings = list(audit.get("warnings", []) or [])
         return {
             "ready": bool(audit.get("ready", False)),

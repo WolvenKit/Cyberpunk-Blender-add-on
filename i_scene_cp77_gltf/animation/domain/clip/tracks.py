@@ -95,11 +95,15 @@ def prepare_track_curves(
         if index is None:
             continue
         index = int(index)
-        constants[index].append(float(entry_value(entry, "value", 0.0)))
+        constants[index].append(
+            (
+                float(entry_value(entry, "time", 0.0)),
+                float(entry_value(entry, "value", 0.0)),
+            )
+        )
         all_indices.add(index)
 
     curves = {}
-    omitted_zero = []
     for index in sorted(all_indices):
         raw_keys = animated.get(index)
         if raw_keys:
@@ -111,75 +115,18 @@ def prepare_track_curves(
             )
             continue
 
-        values = constants.get(index, ())
-        if not values:
+        keys = constants.get(index, ())
+        if not keys:
             continue
-        minimum = min(values)
-        maximum = max(values)
-        value = minimum if minimum == maximum else values[-1]
+        # The key sits at the time the game stores for the constant; its value holds for the whole clip.
+        time, value = keys[-1]
         curves[index] = (
-            np.asarray((0.0,), dtype=np.float64),
+            np.asarray((time * FPS,), dtype=np.float64),
             np.asarray((value,), dtype=np.float64),
             "CONSTANT",
         )
 
-    return curves, tuple(omitted_zero), tuple(sorted(all_indices))
-
-
-def track_curve_matches_source(frames, values, source_dynamic, source_const):
-    expected = aligned_track_curve(source_dynamic) if source_dynamic else None
-    if expected is None and source_const is not None:
-        expected = (
-            np.asarray((0.0,), dtype=np.float64),
-            np.asarray((float(source_const.get("value", 0.0)),), dtype=np.float64),
-        )
-    if expected is None:
-        return False
-    expected_frames, expected_values = expected
-    return (
-        frames.shape == expected_frames.shape
-        and values.shape == expected_values.shape
-        and np.array_equal(
-            np.asarray(frames, dtype=np.float32),
-            np.asarray(expected_frames, dtype=np.float32),
-        )
-        and np.array_equal(
-            np.asarray(values, dtype=np.float32),
-            np.asarray(expected_values, dtype=np.float32),
-        )
-    )
-
-
-def track_payload_fits_simd_grid(track_keys, duration_seconds):
-    """Check that raw keys fill each native frame exactly once per scalar track"""
-    if not track_keys:
-        return True
-    duration = float(np.float32(duration_seconds))
-    frame_count = max(2, int(np.ceil(duration * FPS))) if duration > 0 else 1
-    indices = np.fromiter(
-        (int(key["trackIndex"]) for key in track_keys),
-        dtype=np.int64,
-        count=len(track_keys),
-    )
-    _, counts = np.unique(indices, return_counts=True)
-    if np.any(counts != frame_count):
-        return False
-    times = np.fromiter(
-        (float(key["time"]) for key in track_keys),
-        dtype=np.float64,
-        count=len(track_keys),
-    )
-    if duration <= 0:
-        return bool(np.all(times == 0))
-    frames = np.rint(times * ((frame_count - 1) / duration)).astype(np.int64)
-    if np.any(frames < 0) or np.any(frames >= frame_count):
-        return False
-    expected_times = frames * (duration / (frame_count - 1))
-    precision = 2.0 * np.finfo(np.float32).eps * duration
-    return bool(
-        np.all(np.abs(times - expected_times) <= precision)
-        and len(np.unique(indices * frame_count + frames)) == len(track_keys)
-    )
+    return curves, tuple(sorted(all_indices))
 
 
 FACIAL_RANGE_2 = frozenset({1, 2, 7, 8})

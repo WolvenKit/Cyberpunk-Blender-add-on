@@ -19,6 +19,7 @@ from .. import (
     variables,
 )
 from ..access import get_attr, get_idprop
+from ..properties import NODE_VALUE_KIND_ITEMS
 from ..property_codec import encode_node_property
 from ..sm_records import ENTRY_RED_TYPE, pseudo_node
 from . import reporting
@@ -47,31 +48,8 @@ RECORD_MODELED_FIELDS = frozenset(
 )
 
 
-ENCODABLE_KINDS = {
-    "BOOL",
-    "INT",
-    "UINT",
-    "FLOAT",
-    "STRING",
-    "CNAME",
-    "ENUM",
-    "FLAGS_ENUM",
-    "TRANSFORM_INDEX",
-    "NAMED_TRACK_INDEX",
-    "VISUAL_TAG_CONDITION",
-    "VECTOR2",
-    "VECTOR3",
-    "VECTOR4",
-    "QUATERNION",
-    "QSTRANSFORM",
-    "FLOAT_CLAMP",
-    "CURVE_FLOAT",
-    "ARRAY",
-    "STRUCT",
-    "HANDLE_STRUCT",
-    "NULL",
-    "RAW_JSON",
-}
+# The property codec encodes every value kind a node property can hold.
+ENCODABLE_KINDS = frozenset(item[0] for item in NODE_VALUE_KIND_ITEMS)
 
 
 def _node_name(node: Any) -> str:

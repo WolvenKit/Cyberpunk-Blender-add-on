@@ -33,12 +33,6 @@ def _root_name(tree) -> str:
 
 def _make_subtree(short: str, parent_tree=None):
     sub = new_graph_tree(f"{short}")
-    sub.interface.new_socket(
-        name=CONTAINER_OUTPUT_NAME,
-        in_out="OUTPUT",
-        socket_type="REDengine_AnimGraphSocket_Pose",
-    )
-    sub.nodes.new("NodeGroupOutput")
     root_name = _root_name(parent_tree)
     if root_name:
         # Same linkage as imported subtrees, so root lookups work from inside.
@@ -70,6 +64,9 @@ def build_node(tree, short: str, location=(0.0, 0.0)):
     if definition.is_container or definition.short_name in _STATE_MACHINE_SHORTS:
         node = new_graph_node(tree, container=True)
         node.node_tree = _make_subtree(definition.short_name, tree)
+        if definition.is_container:
+            # Like a game state, a container's body ends in its own Output node.
+            build_node(node.node_tree, "Output", location=(300.0, 0.0))
         # Like the importer: the container's pose output is its own bound socket.
         sock = ensure_socket(
             node, "OUTPUT", CONTAINER_OUTPUT_NAME, "REDengine_AnimGraphSocket_Pose"

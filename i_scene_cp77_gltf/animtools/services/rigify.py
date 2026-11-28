@@ -3,6 +3,7 @@ from __future__ import annotations
 import bpy
 
 from ...animation.domain.clip.bake import frame_sequence
+from ...animation.domain.clip.root_motion import root_motion_type_for_export
 from ...animation.domain.rigify.mapping import FORWARD_CONSTRAINT
 from ...animation.model.clip.bones import ANIMATION_BONE_SET
 from ...blender.action_metadata import ensure_action_defaults
@@ -36,6 +37,8 @@ from ..blender.rigify.state import RigifyBuildSession
 from ..model.requests import (
     BAKE_RANGE_ACTION,
     BAKE_RANGE_SCENE,
+    ROOT_TRAVEL_IN_PLACE,
+    ROOT_TRAVEL_POSE,
     RigifyBakeDefaults,
     RigifyBakeRequest,
 )
@@ -248,6 +251,7 @@ def bake_actions(
     frame_start: int,
     frame_end: int,
     step: int,
+    root_travel: str,
 ) -> OperationResult:
     """Bake each named Rigify action onto the source's animation bones, the Rigify rig keeping its own action"""
     source, rig = linked_pair(context)
@@ -274,6 +278,7 @@ def bake_actions(
             frame_start=int(start),
             frame_end=int(end),
             step=max(1, int(step)),
+            root_travel=root_travel,
         )
         result = bake_to_source(context, source, rig, request)
         if not result.ok:
@@ -352,9 +357,26 @@ def bake_to_source(context, source, rig, request: RigifyBakeRequest) -> Operatio
     target_action = new_tracked_datablock("actions", action_name)
     target_action.use_fake_user = True
     ensure_action_defaults(target_action)
-    # Root holds its rest and the hips carry the travel, as in a game clip exported with Bake Into Pose.
-    target_action["rootMotionType"] = "None"
     frames = frame_sequence(request.frame_start, request.frame_end, request.step)
+    # The body bakes relative to a Root that follows Rigify's root control. Make In Place then returns the Root to rest.
+    root = source.pose.bones.get("Root")
+    control = (
+        forward.root_control(rig)
+        if root is not None and request.root_travel != ROOT_TRAVEL_POSE
+        else None
+    )
+    root_moved = False
+
+    def follow(_frame):
+        nonlocal root_moved
+        if control is not None:
+            root_moved = (
+                forward.place_root(context, source, root, rig, control) or root_moved
+            )
+        forward.apply_follow_pose(source)
+        if control is not None and request.root_travel == ROOT_TRAVEL_IN_PLACE:
+            reset_pose_bones(source, (root.name,))
+
     try:
         with preserved_context():
             following = sync_enabled(source)
@@ -377,7 +399,7 @@ def bake_to_source(context, source, rig, request: RigifyBakeRequest) -> Operatio
                 source,
                 present_bones,
                 frames,
-                before_sample=lambda _frame: forward.apply_follow_pose(source),
+                before_sample=follow,
             )
             # The follow turns and moves the bones but never scales them, and game clips carry no scale.
             write_pose_bone_samples(
@@ -390,6 +412,12 @@ def bake_to_source(context, source, rig, request: RigifyBakeRequest) -> Operatio
             )
             if not following:
                 forward.clear_forward_constraints(source)
+            target_action["rootMotionType"] = root_motion_type_for_export(
+                "None",
+                "EXPORT",
+                has_root_transforms=root_moved
+                and request.root_travel != ROOT_TRAVEL_IN_PLACE,
+            )
     except (KeyError, RuntimeError, ReferenceError, TypeError, ValueError) as exc:
         _LOG.error(
             "Rigify bake failed: source=%s rig=%s error=%s",

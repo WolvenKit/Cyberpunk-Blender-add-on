@@ -121,7 +121,6 @@ def _keep_clip_index(self, _value):
 class CP77_AnimEventSwitchItem(PropertyGroup):
     name: StringProperty(name="Switch Name", default="")
     value: StringProperty(name="Switch Value", default="")
-    source_json: StringProperty(default="", options={"HIDDEN"})
 
 
 class CP77_AnimEventParamItem(PropertyGroup):
@@ -131,7 +130,6 @@ class CP77_AnimEventParamItem(PropertyGroup):
     enter_curve_time: FloatProperty(name="Enter Curve Time", default=1.0)
     exit_curve_type: StringProperty(name="Exit Curve Type", default="Linear")
     exit_curve_time: FloatProperty(name="Exit Curve Time", default=1.0)
-    source_json: StringProperty(default="", options={"HIDDEN"})
 
 
 class CP77_WorkspotActionItem(PropertyGroup):
@@ -181,7 +179,6 @@ class CP77_WorkspotActionItem(PropertyGroup):
     fallback_slot: StringProperty(
         name="Fallback Slot", default="", description="TweakDBID as numeric string"
     )
-    source_json: StringProperty(default="", options={"HIDDEN"})
     source_action_type: StringProperty(default="", options={"HIDDEN"})
 
 
@@ -319,7 +316,6 @@ class CP77_AnimEventItem(PropertyGroup):
 
     workspot_actions: CollectionProperty(type=CP77_WorkspotActionItem)
     workspot_actions_index: IntProperty(default=0)
-    source_json: StringProperty(default="", options={"HIDDEN"})
     source_event_type: StringProperty(default="", options={"HIDDEN"})
 
 

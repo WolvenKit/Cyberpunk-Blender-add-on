@@ -34,14 +34,16 @@ class REDENGINE_PT_inputs(bpy.types.Panel):
         icon = "TRIA_DOWN" if expanded else "TRIA_RIGHT"
         row.prop(tree, expanded_prop, text="", icon=icon, emboss=False)
         row.label(text=var_type)
+        row.operator("redengine.add_variable", text="", icon="ADD").var_type = var_type
         return expanded
 
-    def _draw_variable_entry(self, layout, var):
+    def _draw_variable_entry(self, layout, var, index):
         vbox = layout.box()
         row = vbox.row(align=True)
         icon = "TRIA_DOWN" if var.expanded else "TRIA_RIGHT"
         row.prop(var, "expanded", text="", icon=icon, emboss=False)
         row.prop(var, "name", text="")
+        row.operator("redengine.remove_variable", text="", icon="X").index = index
         if not var.expanded:
             return
         detail = vbox.column(align=True)
@@ -52,8 +54,10 @@ class REDENGINE_PT_inputs(bpy.types.Panel):
         by_type: dict[str, list[object]] = {
             var_type: [] for var_type, _ in self._VARIABLE_GROUPS
         }
-        for var in getattr(tree, "variables", []) or []:
-            by_type.setdefault(str(getattr(var, "var_type", "")), []).append(var)
+        for index, var in enumerate(getattr(tree, "variables", []) or []):
+            by_type.setdefault(str(getattr(var, "var_type", "")), []).append(
+                (index, var)
+            )
 
         for var_type, expanded_prop in self._VARIABLE_GROUPS:
             entries = by_type.get(var_type, [])
@@ -67,8 +71,8 @@ class REDENGINE_PT_inputs(bpy.types.Panel):
             if not entries:
                 body.label(text="No variables declared.", icon="INFO")
                 continue
-            for var in entries:
-                self._draw_variable_entry(body, var)
+            for index, var in entries:
+                self._draw_variable_entry(body, var, index)
 
     def _draw_features(self, layout, tree):
         if not tree.features:

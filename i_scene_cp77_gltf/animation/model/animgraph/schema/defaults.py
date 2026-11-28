@@ -9,7 +9,7 @@ from .....assetio.transform_values import encode_qs_transform, encode_wkit_quate
 from .....core.log import get_logger
 from ..constants import ANIM_NODE_PREFIX
 from ..indices import cname
-from . import enums, registry
+from . import enums, registry, serialized_fields
 from .type_utils import unwrap_indirect_type
 
 _LOG = get_logger(__name__)
@@ -64,8 +64,15 @@ NULL_ARRAY_DEFAULT_FIELDS = frozenset(
 )
 
 
-def _is_nonserialized_property(prop: dict) -> bool:
-    return bool(int(prop.get("flags", 0)) & 0x08)
+def is_nonserialized_property(prop: dict) -> bool:
+    return bool(int(prop.get("flags", 0)) & 0x18)
+
+
+def wolvenkit_value(owner_type: str, field_name: str, value: Any) -> Any:
+    """value, or WolvenKit's default where value is null and WolvenKit can't write the field null"""
+    if value is None and serialized_fields.refuses_null(owner_type, field_name):
+        return serialized_fields.default(owner_type, field_name)
+    return value
 
 
 def _schema_vector3(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> dict[str, Any]:
@@ -224,10 +231,16 @@ def schema_default_struct_for_type(red_type: str, *, _depth: int = 0) -> dict[st
         ptype = str(prop.get("type", "") or "")
         if not name or name == "$type":
             continue
-        if _is_nonserialized_property(prop):
+        if is_nonserialized_property(prop) or not serialized_fields.accepts(
+            red_type, name
+        ):
             continue
-        out[name] = schema_default_value(
-            ptype, field_name=name, parent_type=red_type, _depth=_depth + 1
+        out[name] = wolvenkit_value(
+            red_type,
+            name,
+            schema_default_value(
+                ptype, field_name=name, parent_type=red_type, _depth=_depth + 1
+            ),
         )
     return out
 
@@ -255,7 +268,9 @@ def schema_default_data_for_type(red_type: str) -> dict[str, Any]:
             ptype = str(prop.get("type", "") or "")
             if not name or name == "$type":
                 continue
-            if _is_nonserialized_property(prop):
+            if is_nonserialized_property(prop) or not serialized_fields.accepts(
+                red_type, name
+            ):
                 continue
 
             if (
@@ -263,8 +278,10 @@ def schema_default_data_for_type(red_type: str) -> dict[str, Any]:
                 and name not in ANIM_BASE_SERIALIZED_DEFAULT_FIELDS
             ):
                 continue
-            data[name] = schema_default_value(
-                ptype, field_name=name, parent_type=owner_type
+            data[name] = wolvenkit_value(
+                red_type,
+                name,
+                schema_default_value(ptype, field_name=name, parent_type=owner_type),
             )
 
         if owner_type == f"{ANIM_NODE_PREFIX}Base":

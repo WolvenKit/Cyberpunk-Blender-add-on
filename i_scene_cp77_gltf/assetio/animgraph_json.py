@@ -6,6 +6,8 @@ import re
 from json.decoder import scanstring
 from typing import Any
 
+from .values import json_int
+
 _JSON_NUMBER = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 
 
@@ -35,14 +37,16 @@ def _parse_primitive(text: str, index: int) -> tuple[Any, int]:
     if match is None:
         raise json.JSONDecodeError("Expecting value", text, index)
     token = match.group(0)
-    value = float(token) if any(marker in token for marker in ".eE") else int(token)
+    value = (
+        float(token) if any(marker in token for marker in ".eE") else json_int(token)
+    )
     return value, match.end()
 
 
 def loads(text: str) -> Any:
     """Parse JSON with the C decoder, falling back to the iterative parser for very deep documents"""
     try:
-        return json.loads(text)
+        return json.loads(text, parse_int=json_int)
     except RecursionError:
         return _loads_iterative(text)
 

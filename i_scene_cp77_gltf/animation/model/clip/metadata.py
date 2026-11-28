@@ -9,14 +9,10 @@ from ....core.log import get_logger
 _LOG = get_logger(__name__)
 
 FPS = 30.0
-ANIMATION_EXTRAS_SNAPSHOT_KEY = "cp77_animation_extras_json"
 SKIN_EXTRAS_SNAPSHOT_KEY = "cp77_skin_extras_json"
 SOURCE_REST_SNAPSHOT_KEY = "cp77_animation_source_rest_json"
-SOURCE_CHANNELS_SNAPSHOT_KEY = "cp77_animation_source_channels_json"
 SOURCE_NAME_KEY = "cp77_animation_source_name"
 IMPORTED_NAME_KEY = "cp77_animation_imported_name"
-TRACKS_IMPORTED_KEY = "cp77_animation_tracks_imported"
-TRACK_CURVES_SNAPSHOT_KEY = "cp77_animation_track_curves_json"
 
 ANIMATION_SCHEMA = {"type": "wkit.cp2077.gltf.anims", "version": 5}
 ANIMATION_TYPES = frozenset(
@@ -53,20 +49,21 @@ ACTION_DEFAULTS = {
     "frameClampingEndFrame": -1,
     "numExtraJoints": 0,
     "numExtraTracks": 0,
-    "constTrackKeys": [],
-    "trackKeys": [],
     "fallbackFrameIndices": [],
     "optimizationHints": OPTIMIZATION_HINT_DEFAULTS,
 }
+# Float tracks live in the action's F-Curves and events in its event list; only the export writes them as extras.
 ANIMATION_EXTRAS_DEFAULTS = {
     **ACTION_DEFAULTS,
+    "constTrackKeys": [],
+    "trackKeys": [],
     "animEvents": None,
 }
-ACTION_FIELDS = tuple(ACTION_DEFAULTS) + ("animEvents",)
+ACTION_FIELDS = tuple(ACTION_DEFAULTS)
 
 
 def track_payload_duration(extras) -> float:
-    """Return the final timestamp carried by scalar animation keys"""
+    """The latest float-track key time a clip's extras carry"""
     return max(
         (
             float(entry["time"])
@@ -504,22 +501,3 @@ def with_simd_preference(hints, prefer_simd: bool) -> dict:
         "maxRotationCompression": optimization_hint(hints, "maxRotationCompression", 0),
         "simdQuantizationBits": optimization_hint(hints, "simdQuantizationBits", 0),
     }
-
-
-def source_channel_index(snapshot) -> dict[tuple[int, str], dict]:
-    if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
-        return {}
-    channels = snapshot.get("channels")
-    if not isinstance(channels, list):
-        return {}
-    result = {}
-    for channel in channels:
-        if not isinstance(channel, dict):
-            continue
-        try:
-            key = (int(channel["jointIndex"]), str(channel["path"]))
-        except (KeyError, TypeError, ValueError):
-            continue
-        if key not in result:
-            result[key] = channel
-    return result

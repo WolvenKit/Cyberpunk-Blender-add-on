@@ -55,6 +55,11 @@ class JALIGenerationRequest:
     target: str = JALI_TARGET_NEW
 
 
+ROOT_TRAVEL_IN_PLACE = "IN_PLACE"
+ROOT_TRAVEL_POSE = "POSE"
+ROOT_TRAVEL_ROOT_MOTION = "ROOT_MOTION"
+
+
 @dataclass(frozen=True, slots=True)
 class RigifyBakeRequest:
     action_name: str
@@ -62,6 +67,7 @@ class RigifyBakeRequest:
     frame_start: int
     frame_end: int
     step: int = 1
+    root_travel: str = ROOT_TRAVEL_IN_PLACE
 
 
 BAKE_RANGE_SCENE = "SCENE"

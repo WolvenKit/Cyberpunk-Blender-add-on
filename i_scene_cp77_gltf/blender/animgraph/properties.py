@@ -3,6 +3,7 @@ import bpy
 from ...animation.model.animgraph.schema import enums
 from ...core.log import debug_exception, get_logger
 from . import math_expression, variables
+from .change_hooks import VALUE_EDITED, notify_change
 
 _LOG = get_logger(__name__)
 
@@ -85,9 +86,14 @@ def _on_enum_choice_updated(self, context):
         _LOG.error("AnimGraph enum choice update failed", exc_info=True)
 
 
+def _on_node_value_updated(self, context):
+    notify_change(VALUE_EDITED, self)
+
+
 def _on_string_value_updated(self, context):
     if self.key == math_expression.FORMULA_KEY:
         math_expression.formula_edited(self)
+    notify_change(VALUE_EDITED, self)
 
 
 class REDengine_AnimCurvePoint(bpy.types.PropertyGroup):
@@ -155,9 +161,9 @@ class REDengine_AnimNodeProperty(bpy.types.PropertyGroup):
     editable: bpy.props.BoolProperty(name="Editable", default=True)
     expanded: bpy.props.BoolProperty(name="Expanded", default=False)
 
-    bool_value: bpy.props.BoolProperty(name="Value")
-    int_value: bpy.props.IntProperty(name="Value")
-    float_value: bpy.props.FloatProperty(name="Value")
+    bool_value: bpy.props.BoolProperty(name="Value", update=_on_node_value_updated)
+    int_value: bpy.props.IntProperty(name="Value", update=_on_node_value_updated)
+    float_value: bpy.props.FloatProperty(name="Value", update=_on_node_value_updated)
     string_value: bpy.props.StringProperty(
         name="Value", update=_on_string_value_updated
     )
@@ -167,18 +173,29 @@ class REDengine_AnimNodeProperty(bpy.types.PropertyGroup):
     )
     enum_storage: bpy.props.StringProperty(name="Enum Storage", default="name")
     enum_raw_value: bpy.props.StringProperty(name="Enum Raw Value")
-    vector_value: bpy.props.FloatVectorProperty(name="Value", size=4)
+    vector_value: bpy.props.FloatVectorProperty(
+        name="Value", size=4, update=_on_node_value_updated
+    )
     vector_size: bpy.props.IntProperty(name="Vector Size", default=4, min=0, max=4)
     clamp_use_min: bpy.props.BoolProperty(name="Use Min", default=False)
     clamp_use_max: bpy.props.BoolProperty(name="Use Max", default=False)
     qs_translation: bpy.props.FloatVectorProperty(
-        name="Translation", size=4, default=(0.0, 0.0, 0.0, 1.0)
+        name="Translation",
+        size=4,
+        default=(0.0, 0.0, 0.0, 1.0),
+        update=_on_node_value_updated,
     )
     qs_rotation: bpy.props.FloatVectorProperty(
-        name="Rotation", size=4, default=(0.0, 0.0, 0.0, 1.0)
+        name="Rotation",
+        size=4,
+        default=(0.0, 0.0, 0.0, 1.0),
+        update=_on_node_value_updated,
     )
     qs_scale: bpy.props.FloatVectorProperty(
-        name="Scale", size=4, default=(1.0, 1.0, 1.0, 1.0)
+        name="Scale",
+        size=4,
+        default=(1.0, 1.0, 1.0, 1.0),
+        update=_on_node_value_updated,
     )
     raw_json: bpy.props.StringProperty(name="Raw JSON")
     struct_handle_id: bpy.props.StringProperty(name="Struct HandleId")

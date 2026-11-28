@@ -21,7 +21,7 @@ from ....animation.domain.rigify.mapping import (
     forward_neutral_key,
     resolve_forward_target,
 )
-from ....bartmoss.matrix import flatten_matrix
+from ....bartmoss.matrix import flatten_matrix, matrix_is_identity
 from ....blender.armature_edit import capture_constraint, recreate_constraint
 from ....blender.context import preserved_context, safe_mode_switch
 from ....blender.identity import rna_identity, rna_is_live
@@ -391,3 +391,28 @@ def apply_follow_pose(source) -> None:
                 from_space="POSE",
                 to_space="LOCAL",
             )
+
+
+def root_control(rig):
+    """Rigify's root control, which places the whole rig"""
+    name = resolve_forward_target("Root", "", set(rig.pose.bones.keys()))
+    return rig.pose.bones.get(name) if name is not None else None
+
+
+def place_root(context, source, root, rig, control) -> bool:
+    """Move the source's Root as far as Rigify's root control has moved from its rest, saying whether it moved"""
+    moved = (
+        rig.matrix_world
+        @ control.matrix
+        @ control.bone.matrix_local.inverted()
+        @ rig.matrix_world.inverted()
+    )
+    # Like the follow, the Root takes the control's move and turn but not its scale.
+    location, rotation, _scale = (
+        source.matrix_world.inverted() @ moved @ source.matrix_world
+    ).decompose()
+    shift = Matrix.LocRotScale(location, rotation, None)
+    root.matrix = shift @ root.bone.matrix_local
+    # The following bones are written relative to the Root, so it is evaluated first.
+    context.view_layer.update()
+    return not matrix_is_identity(shift, 1e-6)
