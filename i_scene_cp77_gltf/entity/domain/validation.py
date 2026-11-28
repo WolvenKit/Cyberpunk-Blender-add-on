@@ -80,16 +80,13 @@ def appearance_issues(
         name = component_name(component)
         binding = binding_of(component, app.handles)
         if binding is not None:
-            if binding.target in removed_names:
-                report(
-                    binding.target,
-                    f'"{binding.target}" is attached to by "{name}"; reattach it first',
-                )
-            elif binding.target not in targets:
-                report(
-                    name,
-                    f'Attach To "{binding.target}" doesn\'t exist in this appearance',
-                )
+            if binding.target not in targets:
+                # A component bound to a removed one stays bound to its name.
+                if binding.target not in removed_names:
+                    report(
+                        name,
+                        f'Attach To "{binding.target}" doesn\'t exist in this appearance',
+                    )
             elif binding.slot and binding.slot not in targets[binding.target]:
                 report(
                     name, f'Slot "{binding.slot}" doesn\'t exist on "{binding.target}"'

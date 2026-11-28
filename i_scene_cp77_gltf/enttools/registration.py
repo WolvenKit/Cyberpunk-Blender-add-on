@@ -1,16 +1,15 @@
 import bpy
 
+from ..blender.entity.records import set_record_listeners
 from ..core.registration import RegistrationLedger
+from .handlers.property_updates import field_changed, rig_changed
 from .handlers.selection_sync import on_depsgraph_update, reset_selection_sync
 from .handlers.ui_refresh import cancel_refresh
 from .operators import ENTITY_OPERATOR_CLASSES
-from .properties import (
-    ENTITY_PROPERTY_CLASSES,
-    CP77EntityAppearanceState,
-    CP77EntityToolsState,
-)
+from .properties import ENTITY_PROPERTY_CLASSES, CP77EntityToolsState
 from .runtime.documents import clear_source_documents
 from .runtime.scene_cache import clear_entity_caches
+from .runtime.updates import updates_suspended
 from .ui import ENTITY_UI_CLASSES
 from .ui.lists import forget_list_depths
 
@@ -18,16 +17,23 @@ _CLASSES = (*ENTITY_PROPERTY_CLASSES, *ENTITY_OPERATOR_CLASSES, *ENTITY_UI_CLASS
 _LEDGER = RegistrationLedger("enttools")
 
 
+def _field_changed(context, item, field):
+    if not updates_suspended():
+        field_changed(context, item, field)
+
+
+def _rig_changed(context, record):
+    if not updates_suspended():
+        rig_changed(context, record)
+
+
 def register_enttools():
     if _LEDGER.active:
         return
     try:
         _LEDGER.register_classes(_CLASSES)
-        _LEDGER.add_property(
-            bpy.types.Collection,
-            "cp77_entity_state",
-            bpy.props.PointerProperty(type=CP77EntityAppearanceState),
-        )
+        set_record_listeners(field_changed=_field_changed, rig_changed=_rig_changed)
+        _LEDGER.add_cleanup("entity record listeners", set_record_listeners)
         _LEDGER.add_property(
             bpy.types.Scene,
             "cp77_entity_tools",

@@ -34,5 +34,3 @@ LIGHT_COMPONENT_TYPES = frozenset(
     }
 )
 
-
-COMPONENT_TAG_KEY = "cp77_entity_component"

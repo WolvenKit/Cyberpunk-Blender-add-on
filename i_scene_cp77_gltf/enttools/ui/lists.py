@@ -3,6 +3,8 @@ from __future__ import annotations
 from bpy.app.handlers import persistent
 from bpy.types import UIList
 
+from ...blender.entity.records import is_mesh_item
+
 TYPE_ICONS = {
     "MESH": "MESH_DATA",
     "SKINNED": "ARMATURE_DATA",
@@ -100,7 +102,10 @@ class CP77_UL_EntityComponents(UIList):
         needle = self.filter_name.casefold()
         flags = [
             self.bitflag_filter_item
-            if not item.removed and (not needle or needle in item.name.casefold())
+            # Lights and widgets have records too; the list shows mesh components.
+            if not item.removed
+            and is_mesh_item(item)
+            and (not needle or needle in item.name.casefold())
             else 0
             for item in items
         ]

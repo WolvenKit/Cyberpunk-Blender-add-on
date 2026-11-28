@@ -2,19 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ...assetio.values import json_object
 from ...blender.collections import root_objects
 from ...blender.entity.skinning import bind_skinned_objects_to_rig
 from ...blender.entity.transforms import (
     configure_child_of_constraint,
     flush_pending_child_of_inverse_requests,
 )
-from ...blender.mesh import SOURCE_MESH_EXTRAS_KEY
+from ...blender.mesh_appearances import appearance_material_names
 from ...entity.domain.chunks import FULL_MASK, parse_mask, part_visible
 from ...gltf.submesh import submesh_index_for_object
 from ...materials.blender.skin_runtime import bind_skin_materials_for_object
 
-ENABLED_KEY = "cp77_component_enabled"
 CHUNK_MASK_KEY = "cp77_chunk_mask"
 
 
@@ -28,7 +26,8 @@ class Part:
 
 
 def material_names(obj) -> list[str]:
-    return list(json_object(obj.get(SOURCE_MESH_EXTRAS_KEY)).get("materialNames") or ())
+    """The game material obj shows in each appearance of its mesh"""
+    return appearance_material_names(obj) if obj.data is not None else []
 
 
 def parts(objects) -> tuple[Part, ...]:
@@ -45,11 +44,10 @@ def parts(objects) -> tuple[Part, ...]:
     )
 
 
-def _apply_visibility(objects) -> None:
+def _apply_visibility(objects, enabled: bool) -> None:
     for obj in objects:
         if obj.type != "MESH":
             continue
-        enabled = bool(obj.get(ENABLED_KEY, True))
         mask = parse_mask(obj.get(CHUNK_MASK_KEY))
         index = submesh_index_for_object(obj)
         hidden = not enabled or (index is not None and not part_visible(mask, index))
@@ -61,15 +59,15 @@ def _apply_visibility(objects) -> None:
 def apply_enabled(objects, enabled: bool, mask: int = FULL_MASK) -> None:
     """Show or hide the component"""
     for obj in objects:
-        obj[ENABLED_KEY] = bool(enabled)
         obj[CHUNK_MASK_KEY] = str(int(mask))
-    _apply_visibility(objects)
+    _apply_visibility(objects, enabled)
 
 
-def apply_chunk_mask(objects, mask: int) -> None:
+def apply_chunk_mask(objects, mask: int, enabled: bool) -> None:
+    """Show the parts mask names of a component, enabled or not"""
     for obj in objects:
         obj[CHUNK_MASK_KEY] = str(int(mask) if mask is not None else FULL_MASK)
-    _apply_visibility(objects)
+    _apply_visibility(objects, enabled)
 
 
 def apply_attach(objects, target, subtarget: str = "") -> None:
@@ -89,8 +87,8 @@ def apply_attach(objects, target, subtarget: str = "") -> None:
     flush_pending_child_of_inverse_requests()
 
 
-def apply_skin(objects, rig) -> None:
-    """Deform the component's meshes with rig, or stop deforming them"""
+def apply_skin(objects, rig, collection) -> None:
+    """Deform the component's meshes, which collection holds, with rig, or stop deforming them"""
     meshes = [obj for obj in objects if obj.type == "MESH"]
     for obj in meshes:
         modifiers = [
@@ -107,5 +105,8 @@ def apply_skin(objects, rig) -> None:
                     modifier.object = rig
     if rig is not None:
         bind_skinned_objects_to_rig(
-            meshes, rig, bind_materials=bind_skin_materials_for_object
+            meshes,
+            rig,
+            bind_materials=bind_skin_materials_for_object,
+            collection=collection,
         )

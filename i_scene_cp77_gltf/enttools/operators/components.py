@@ -3,6 +3,7 @@ from __future__ import annotations
 from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy.types import Operator
 
+from ...blender.mesh_appearances import materials_built
 from ...blender.operator_results import execute_operation
 from ...core.log import get_logger
 from ...core.notifications import report
@@ -193,6 +194,11 @@ class CP77_OT_EntityMeshAppearance(Operator):
     bl_options = {"REGISTER", "UNDO", "INTERNAL"}
 
     name: StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        item = current_component(context)[1]
+        return item is not None and materials_built(item.mesh_collection)
 
     def execute(self, context):
         return _component_call(

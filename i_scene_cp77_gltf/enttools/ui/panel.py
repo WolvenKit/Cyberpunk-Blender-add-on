@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from ...blender.entity.records import entity_record, is_mesh_item, owner_records
+from ...blender.mesh_appearances import materials_built
 from ...entity.domain.chunks import FULL_MASK, parse_mask, part_visible
 from ...entity.model.component_types import SKINNED_TYPES
 from ..handlers.ui_refresh import choices_key, schedule_refresh
 from ..operators.appearances import (
+    CP77_OT_EntityBuildMaterials,
     CP77_OT_EntityDuplicateAppearance,
     CP77_OT_EntityMakeDefault,
     CP77_OT_EntityNewMeshAppearance,
+    CP77_OT_EntityRefresh,
     CP77_OT_EntityRemoveAppearance,
     CP77_OT_EntityRenameAppearance,
 )
@@ -18,8 +22,9 @@ from ..operators.components import (
     CP77_OT_EntityShowAllParts,
 )
 from ..operators.export import CP77_OT_EntityExport
-from ..runtime.scene_cache import component_view, entity_index
-from ..services.selection import current_collection, selected_component
+from ..runtime.scene_cache import component_view, component_view_stale, entity_index
+from ..services.appearances import is_default
+from ..services.selection import current_collection, current_component, current_entity
 from .menus import (
     PART_CONTEXT_KEY,
     CP77_MT_EntityComponentMore,
@@ -29,25 +34,32 @@ from .menus import (
 )
 
 
-def _ready(tools, collection) -> bool:
-    """Whether the selected appearance's state and pickers are prepared"""
-    ready = collection is not None and collection.cp77_entity_state.initialized
+def _ready(tools, entity, collection) -> bool:
+    """Whether the entity's and the selected appearance's records and pickers are prepared"""
+    ready = all(
+        owner_records(owner).fields_filled
+        for owner in (entity, collection)
+        if owner is not None
+    )
     if not ready or tools.choices_key != choices_key(
-        tools.entity, collection.name, tools.component_index
+        tools.entity,
+        collection.name if collection is not None else "",
+        tools.component_index,
     ):
         schedule_refresh()
     return ready
 
 
-def _draw_pickers(layout, tools, collection):
+def _draw_pickers(layout, tools, entity, collection):
     layout.use_property_split = True
     layout.use_property_decorate = False
     layout.prop(tools, "entity")
+    layout.prop(entity_record(entity), "rig")
     row = layout.row(align=True)
     row.prop(tools, "appearance")
     row.operator(CP77_OT_EntityDuplicateAppearance.bl_idname, text="", icon="DUPLICATE")
     row.operator(CP77_OT_EntityRenameAppearance.bl_idname, text="", icon="GREASEPENCIL")
-    default = collection is not None and collection.cp77_entity_state.is_default
+    default = collection is not None and is_default(collection)
     row.operator(
         CP77_OT_EntityMakeDefault.bl_idname,
         text="",
@@ -63,12 +75,27 @@ def _draw_pickers(layout, tools, collection):
     )
 
 
-def _draw_components(layout, tools, collection):
+def _draw_components(layout, tools, entity, collection):
+    record = entity_record(entity)
+    # The .ent's own components, which every appearance has, come first.
+    if any(is_mesh_item(item) for item in record.components):
+        layout.label(text="Entity")
+        layout.template_list(
+            "CP77_UL_EntityComponents",
+            "entity",
+            record,
+            "components",
+            tools,
+            "entity_component_index",
+            rows=4,
+        )
+    if collection is None:
+        return
     row = layout.row()
     row.template_list(
         "CP77_UL_EntityComponents",
         "",
-        collection.cp77_entity_state,
+        owner_records(collection),
         "components",
         tools,
         "component_index",
@@ -102,12 +129,25 @@ def _draw_component(layout, tools, item, view):
 
 
 def _draw_mesh_appearance(layout, item, view):
+    if component_view_stale(item, view):
+        row = layout.row(align=True)
+        row.label(text="Mesh appearances changed in the Mesh panel", icon="ERROR")
+        row.operator(CP77_OT_EntityRefresh.bl_idname, icon="FILE_REFRESH")
+    built = materials_built(item.mesh_collection)
     row = layout.row(align=True)
-    row.menu(
+    # Imported without materials: the mesh appearance stays as it is until its materials are built.
+    choice = row.row(align=True)
+    choice.enabled = built
+    choice.menu(
         CP77_MT_EntityMeshAppearance.bl_idname, text=item.mesh_appearance or "default"
     )
-    row.operator(CP77_OT_EntityNewMeshAppearance.bl_idname, text="", icon="DUPLICATE")
-    row.menu(CP77_MT_EntityRemoveMeshAppearance.bl_idname, text="", icon="TRASH")
+    if built:
+        row.operator(
+            CP77_OT_EntityNewMeshAppearance.bl_idname, text="", icon="DUPLICATE"
+        )
+        row.menu(CP77_MT_EntityRemoveMeshAppearance.bl_idname, text="", icon="TRASH")
+    else:
+        row.operator(CP77_OT_EntityBuildMaterials.bl_idname, icon="MATERIAL")
     names = view.mesh_appearances
     appearance_index = (
         names.index(item.mesh_appearance) if item.mesh_appearance in names else 0
@@ -148,19 +188,20 @@ def draw_entity(layout, context):
     header.label(text="Entity")
     if not body:
         return
+    entity = current_entity(context)
     collection = current_collection(context)
-    ready = _ready(tools, collection)
-    _draw_pickers(body.column(), tools, collection)
-    if collection is None:
+    if entity is None:
         return
+    ready = _ready(tools, entity, collection)
+    _draw_pickers(body.column(), tools, entity, collection)
     header, components = body.panel("cp77_entity_components", default_closed=False)
     header.label(text="Components")
     if components and ready:
-        _draw_components(components, tools, collection)
-    item = selected_component(collection, tools.component_index)
+        _draw_components(components, tools, entity, collection)
+    owner, item, _index = current_component(context)
     if item is None:
         return
-    view = component_view(collection, item.name)
+    view = component_view(owner, item)
     header, component = body.panel("cp77_entity_component", default_closed=False)
     header.label(text="Component")
     if component:

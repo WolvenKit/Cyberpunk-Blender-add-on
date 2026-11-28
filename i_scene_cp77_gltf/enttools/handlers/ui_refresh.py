@@ -3,9 +3,9 @@ from __future__ import annotations
 import bpy
 
 from ...core.log import get_logger
-from ..blender.state import ensure_appearance_state
+from ..blender.state import filled_record
 from ..runtime.updates import suspended
-from ..services.selection import current_collection, refresh_choices
+from ..services.selection import current_collection, current_entity, refresh_choices
 
 _LOG = get_logger(__name__)
 _PENDING = {"scheduled": False}
@@ -19,9 +19,9 @@ def _refresh():
     _PENDING["scheduled"] = False
     context = bpy.context
     try:
-        collection = current_collection(context)
-        if collection is not None:
-            ensure_appearance_state(collection)
+        for collection in (current_entity(context), current_collection(context)):
+            if collection is not None:
+                filled_record(collection)
         refresh_choices(context)
         tools = context.scene.cp77_entity_tools
         with suspended():

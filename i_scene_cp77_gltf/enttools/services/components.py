@@ -4,7 +4,15 @@ import json
 
 import bpy
 
+from ...blender.armature_bones import MESH_BIND_CORRECTIONS_KEY
 from ...blender.collections import remap_copied_object_references, root_objects
+from ...blender.entity.records import (
+    component_for_object,
+    component_mesh_path,
+    component_objects,
+    is_mesh_item,
+    owner_records,
+)
 from ...blender.identity import rna_identity
 from ...blender.mesh_source import base_mesh, mesh_source
 from ...blender.operator_results import OperationResult
@@ -27,17 +35,20 @@ from ...entity.domain.document import (
 )
 from ...entity.model.component_types import SKINNED_TYPES
 from ..blender import apply, mesh_appearance
-from ..blender.scene import (
-    COMPONENT_NAME_KEY,
-    appearance_record,
-    component_for_object,
-    component_objects,
+from ..blender.placement import (
+    PlacementError,
+    component_frame,
+    imported_frame,
+    record_frames,
 )
 from ..blender.state import (
-    component_mesh_path,
-    ensure_appearance_state,
+    appearance_placements,
+    entity_rig,
+    filled_record,
     load_documents,
+    named_item,
     remember_applied,
+    source_name,
 )
 from ..runtime.scene_cache import clear_entity_caches
 from ..runtime.updates import suspended
@@ -52,7 +63,7 @@ class EditError(RuntimeError):
 
 def _track_new_component(collection, index, name, kind):
     def forget():
-        components = collection.cp77_entity_state.components
+        components = owner_records(collection).components
         if len(components) > index and components[index].name == name:
             components.remove(index)
 
@@ -67,35 +78,30 @@ def _live_items(state):
     return [item for item in state.components if not item.removed]
 
 
-def entity_armature(collection):
-    """The armature the appearance's skinned meshes deform with"""
-    for obj in collection.all_objects:
-        for modifier in getattr(obj, "modifiers", ()):
-            if modifier.type == "ARMATURE" and modifier.object is not None:
-                return modifier.object
-    return next((obj for obj in collection.all_objects if obj.type == "ARMATURE"), None)
-
-
 def _attach_target(collection, state, target: str, slot: str):
     """The object (and bone) a component attaching to target/slot is constrained to"""
     app, ent = load_documents(collection)
-    targets = dict(attach_targets(app, ent, state.source_name))
+    targets = dict(attach_targets(app, ent, source_name(state)))
     names = {item.name for item in _live_items(state)}
     if target not in targets and target not in names:
         raise EditError(f'Attach To "{target}" doesn\'t exist in this appearance')
     if slot and slot not in targets.get(target, ()):
         raise EditError(f'Slot "{slot}" doesn\'t exist on "{target}"')
-    objects = component_objects(collection, target)
+    target_item = named_item(collection, target)
+    objects = component_objects(target_item) if target_item is not None else ()
     if objects and not slot:
         roots = root_objects(objects) or objects[:1]
         return roots[0], ""
-    armature = entity_armature(collection)
+    armature = entity_rig(collection)
+    if armature is None and not slot:
+        # A component the import placed without objects has nothing to constrain to, as the import found.
+        return None, ""
     if armature is None:
         raise EditError(
             f'"{target}" has no object or rig to attach to in this appearance'
         )
     if slot:
-        component = find_component(app, ent, state.source_name, target)
+        component = find_component(app, ent, source_name(state), target)
         return armature, slot_bone(component or {}, slot)
     return armature, ""
 
@@ -124,18 +130,29 @@ def write_values(item, values: dict) -> None:
 
 
 def track_item(collection, index: int) -> None:
-    item = collection.cp77_entity_state.components[index]
+    item = owner_records(collection).components[index]
     previous = {
         key: getattr(item, key)
         for key in item.bl_rna.properties.keys()
-        if key not in {"rna_type", "mesh_collection"}
+        # The links the import wrote aren't edited here.
+        if key
+        not in {
+            "rna_type",
+            "mesh_collection",
+            "obj",
+            "frame",
+            "placed",
+            "skin_attachment",
+            "has_skin_attachment",
+            "skin_root_bone",
+        }
     }
     # Fields an edit has stored but not yet shown come back as last shown.
     previous.update(json.loads(item.applied or "{}"))
     previous_collection = item.mesh_collection
 
     def restore():
-        target = collection.cp77_entity_state.components[index]
+        target = owner_records(collection).components[index]
         write_values(
             target,
             {key: value for key, value in previous.items() if key != "name" or value},
@@ -161,8 +178,6 @@ def _apply_name(collection, state, item, applied, objects):
         raise EditError("A component needs a name")
     if any(other.name == new for other in _live_items(state) if other != item):
         raise EditError(f'Two components are named "{new}"')
-    for obj in objects:
-        obj[COMPONENT_NAME_KEY] = new
     for index, other in enumerate(state.components):
         if other == item:
             continue
@@ -185,16 +200,21 @@ def _apply_enabled(collection, state, item, applied, objects):
     )
 
 
-def _apply_skin_for(collection, state, item, objects):
+def _apply_skin_for(collection, state, item, objects, holder=None):
+    """Skin the component's objects as its type says; holder is their mesh collection while it isn't the component's"""
     if item.type_key not in SKINNED_TYPES or not item.skin_target:
-        apply.apply_skin(objects, None)
+        apply.apply_skin(objects, None, None)
         return
     app, ent = load_documents(collection)
-    if item.skin_target not in rig_targets(app, ent, state.source_name):
+    if item.skin_target not in rig_targets(app, ent, source_name(state)):
         raise EditError(
             f'Deform With "{item.skin_target}" isn\'t a rig in this appearance'
         )
-    apply.apply_skin(objects, entity_armature(collection))
+    apply.apply_skin(
+        objects,
+        entity_rig(collection),
+        holder if holder is not None else item.mesh_collection,
+    )
 
 
 def _apply_type(collection, state, item, applied, objects):
@@ -212,6 +232,33 @@ def _apply_mesh_appearance(collection, state, item, applied, objects):
     if names and item.mesh_appearance not in names:
         raise EditError(f'"{item.mesh_appearance}" isn\'t an appearance of this mesh')
     mesh_appearance.apply_mesh_appearance(objects, item.mesh_appearance)
+
+
+def _bind_frame(collection, state, item):
+    """The world frame the component's binding puts it under now"""
+    placements = appearance_placements(collection, state)
+    key = item.key_name or item.name
+    try:
+        return placements.bind_frame(key, placements.bindings.get(key))
+    except PlacementError as error:
+        raise EditError(str(error)) from error
+
+
+def _place_added(collection, state, item, objects) -> None:
+    """Record an added component's objects, a new mesh in its bind frame, where its localTransform starts"""
+    record_frames(item, objects, _bind_frame(collection, state, item))
+
+
+def _place_replacement(collection, state, item, old_objects, objects) -> None:
+    """Record replacing objects, a new mesh in the frame the replaced ones gave the component, keeping its import"""
+    try:
+        frame = component_frame(old_objects, item.name)
+    except PlacementError as error:
+        raise EditError(str(error)) from error
+    if frame is None:
+        record_frames(item, objects, _bind_frame(collection, state, item))
+        return
+    record_frames(item, objects, frame, imported_frame(item))
 
 
 def _apply_attach(collection, state, item, applied, objects):
@@ -246,10 +293,10 @@ _FIELD_VALUES = {
 @transactional("Entity component edit")
 def apply_field(context, collection, index: int, field: str) -> OperationResult:
     """Show the component's stored field on its objects"""
-    state = ensure_appearance_state(collection)
+    state = filled_record(collection)
     item = state.components[index]
     applied = json.loads(item.applied or "{}")
-    objects = component_objects(collection, applied.get("name", item.name))
+    objects = component_objects(item)
     track_item(collection, index)
     _track_objects(objects)
     try:
@@ -263,7 +310,7 @@ def apply_field(context, collection, index: int, field: str) -> OperationResult:
 
 def set_field(context, collection, index: int, field: str, value) -> OperationResult:
     """Store and show a new value for a component field"""
-    item = ensure_appearance_state(collection).components[index]
+    item = filled_record(collection).components[index]
     write_values(item, _FIELD_VALUES[field](value))
     return apply_field(context, collection, index, field)
 
@@ -272,26 +319,26 @@ def set_field(context, collection, index: int, field: str, value) -> OperationRe
 def set_part_visible(
     context, collection, index: int, part: int, visible: bool
 ) -> OperationResult:
-    item = ensure_appearance_state(collection).components[index]
+    item = filled_record(collection).components[index]
     track_item(collection, index)
     mask = chunks.set_part_visible(
         parse_mask(item.chunk_mask) if item.chunk_mask else FULL_MASK, part, visible
     )
     write_values(item, {"chunk_mask": mask_text(mask)})
-    objects = component_objects(collection, item.name)
+    objects = component_objects(item)
     _track_objects(objects)
-    apply.apply_chunk_mask(objects, mask)
+    apply.apply_chunk_mask(objects, mask, item.enabled)
     return OperationResult.finished()
 
 
 @transactional("Entity chunk visibility")
 def show_all_parts(context, collection, index: int) -> OperationResult:
-    item = ensure_appearance_state(collection).components[index]
+    item = filled_record(collection).components[index]
     track_item(collection, index)
     write_values(item, {"chunk_mask": mask_text(FULL_MASK)})
-    objects = component_objects(collection, item.name)
+    objects = component_objects(item)
     _track_objects(objects)
-    apply.apply_chunk_mask(objects, FULL_MASK)
+    apply.apply_chunk_mask(objects, FULL_MASK, item.enabled)
     return OperationResult.finished()
 
 
@@ -299,8 +346,8 @@ def show_all_parts(context, collection, index: int) -> OperationResult:
 def set_part_material(
     context, collection, index: int, part: int, material: str
 ) -> OperationResult:
-    item = ensure_appearance_state(collection).components[index]
-    objects = component_objects(collection, item.name)
+    item = filled_record(collection).components[index]
+    objects = component_objects(item)
     own = next((found for found in apply.parts(objects) if found.index == part), None)
     if own is None:
         return OperationResult.cancelled(f"The mesh has no part {part}")
@@ -365,7 +412,7 @@ def _owned_elsewhere(objects) -> str:
     for obj in objects:
         found = component_for_object(obj)
         if found is not None:
-            return f'"{obj.name}" already belongs to the component "{found[1]}"; duplicate that component instead'
+            return f'"{obj.name}" already belongs to the component "{found[1].name}"; duplicate that component instead'
     return ""
 
 
@@ -395,7 +442,7 @@ def _delete_objects(objects) -> None:
 
 @transactional("Add entity component")
 def add_component(collection, objects, *, name: str) -> OperationResult:
-    state = ensure_appearance_state(collection)
+    state = filled_record(collection)
     name = name.strip()
     meshes = [obj for obj in objects if obj.type == "MESH"]
     if not name:
@@ -410,7 +457,7 @@ def add_component(collection, objects, *, name: str) -> OperationResult:
     skinned = any(
         modifier.type == "ARMATURE" for obj in meshes for modifier in obj.modifiers
     )
-    candidates = _live_items(state)
+    candidates = [item for item in _live_items(state) if is_mesh_item(item)]
     template = next(
         (item for item in candidates if (item.type_key in SKINNED_TYPES) == skinned),
         None,
@@ -445,11 +492,10 @@ def add_component(collection, objects, *, name: str) -> OperationResult:
             template.skin_target if item.type_key in SKINNED_TYPES else ""
         )
     _track_new_component(collection, len(state.components) - 1, name, "enttools-added")
-    for obj in meshes:
-        obj[COMPONENT_NAME_KEY] = name
     try:
         _apply_attach(collection, state, item, {}, meshes)
         _apply_skin_for(collection, state, item, meshes)
+        _place_added(collection, state, item, meshes)
     except EditError as error:
         return OperationResult.cancelled(str(error), error=error)
     remember_applied(item)
@@ -458,12 +504,12 @@ def add_component(collection, objects, *, name: str) -> OperationResult:
 
 @transactional("Replace entity component mesh")
 def replace_mesh(context, collection, index: int, objects) -> OperationResult:
-    state = ensure_appearance_state(collection)
+    state = filled_record(collection)
     item = state.components[index]
     meshes = [obj for obj in objects if obj.type == "MESH"]
     if not meshes:
         return OperationResult.cancelled("Select the mesh objects to use")
-    old_objects = component_objects(collection, item.name)
+    old_objects = component_objects(item)
     if any(obj in old_objects for obj in meshes):
         return OperationResult.cancelled(
             "Select meshes that aren't already this component"
@@ -487,14 +533,13 @@ def replace_mesh(context, collection, index: int, objects) -> OperationResult:
     if self_modelled and not base:
         base = item.mesh
     track_item(collection, index)
-    for obj in meshes:
-        obj[COMPONENT_NAME_KEY] = item.name
     try:
         _apply_attach(collection, state, item, {}, meshes)
-        _apply_skin_for(collection, state, item, meshes)
+        _apply_skin_for(collection, state, item, meshes, holder)
+        _place_replacement(collection, state, item, old_objects, meshes)
         for child_index, child in enumerate(state.components):
             if not child.removed and child.attach_target == item.name:
-                child_objects = component_objects(collection, child.name)
+                child_objects = component_objects(child)
                 _track_objects(child_objects)
                 apply.apply_attach(
                     child_objects, (root_objects(meshes) or meshes[:1])[0], ""
@@ -508,7 +553,10 @@ def replace_mesh(context, collection, index: int, objects) -> OperationResult:
         if item.mesh_appearance in names
         else (names[0] if names else "default")
     )
-    # The new mesh shows every part; its chunks and appearances are its own, not the replaced mesh's.
+    with suspended():
+        item.mesh_collection = holder
+    # The new mesh shows every part; its chunks and appearances are its own, not the replaced mesh's, and it was
+    # skinned without the skin attachment the replaced mesh was drawn off its component by.
     write_values(
         item,
         {
@@ -517,11 +565,10 @@ def replace_mesh(context, collection, index: int, objects) -> OperationResult:
             "mesh_collection_name": holder.name,
             "chunk_mask": mask_text(FULL_MASK),
             "mesh_appearance": appearance,
+            "has_skin_attachment": False,
         },
     )
     apply.apply_enabled(meshes, item.enabled, FULL_MASK)
-    with suspended():
-        item.mesh_collection = holder
     _delete_objects(old_objects)
     if (
         old_holder is not None
@@ -535,22 +582,11 @@ def replace_mesh(context, collection, index: int, objects) -> OperationResult:
 
 @transactional("Remove entity component")
 def remove_component(context, collection, index: int) -> OperationResult:
-    state = ensure_appearance_state(collection)
+    state = filled_record(collection)
     item = state.components[index]
-    child = next(
-        (
-            other.name
-            for other in _live_items(state)
-            if other.attach_target == item.name and other != item
-        ),
-        None,
-    )
-    if child is not None:
-        return OperationResult.cancelled(
-            f'"{item.name}" is attached to by "{child}"; reattach it first'
-        )
+    # Components attached to this one stay bound to its name.
     name = item.name
-    _delete_objects(component_objects(collection, name))
+    _delete_objects(component_objects(item))
     if item.key_name:
         write_values(item, {"removed": True})
     else:
@@ -561,14 +597,14 @@ def remove_component(context, collection, index: int) -> OperationResult:
 @transactional("Duplicate entity component")
 def duplicate_component(collection, index: int, *, name: str) -> OperationResult:
     """A new component made from copies of this one's objects (sharing their meshes) and its settings"""
-    state = ensure_appearance_state(collection)
+    state = filled_record(collection)
     source = state.components[index]
     name = name.strip()
     if not name:
         return OperationResult.cancelled("A component needs a name")
     if any(item.name == name for item in _live_items(state)):
         return OperationResult.cancelled(f'Two components are named "{name}"')
-    objects = component_objects(collection, source.name)
+    objects = component_objects(source)
     if not objects:
         return OperationResult.cancelled(f"{source.name} has no objects")
     object_map = {
@@ -579,11 +615,16 @@ def duplicate_component(collection, index: int, *, name: str) -> OperationResult
     collection.children.link(holder)
     for duplicate in object_map.values():
         holder.objects.link(duplicate)
-        duplicate[COMPONENT_NAME_KEY] = name
     remap_copied_object_references(list(object_map.values()), object_map)
     mesh = component_mesh_path(source)
-    with suspended():
-        item = state.components.add()
+    # The copy's mesh collection keeps the bind corrections its shared mesh was skinned with.
+    if MESH_BIND_CORRECTIONS_KEY in source.mesh_collection:
+        holder[MESH_BIND_CORRECTIONS_KEY] = source.mesh_collection[
+            MESH_BIND_CORRECTIONS_KEY
+        ]
+    # Read before adding: adding to the list can move its items.
+    copied = {
+        field: getattr(source, field)
         for field in (
             "enabled",
             "type_key",
@@ -592,21 +633,24 @@ def duplicate_component(collection, index: int, *, name: str) -> OperationResult
             "attach_target",
             "attach_slot",
             "skin_target",
-        ):
-            setattr(item, field, getattr(source, field))
-        if source.key_name:
-            item.template_name, item.template_cruid = source.key_name, source.key_cruid
-        else:
-            item.template_name, item.template_cruid = (
-                source.template_name,
-                source.template_cruid,
-            )
+        )
+    }
+    template = (
+        (source.key_name, source.key_cruid)
+        if source.key_name
+        else (source.template_name, source.template_cruid)
+    )
+    base = source.base_mesh or (source.mesh if mesh != source.mesh else "")
+    with suspended():
+        item = state.components.add()
+        # The collection first: the mesh appearance is stored on it.
+        item.mesh_collection, item.mesh_collection_name = holder, holder.name
+        for field, value in copied.items():
+            setattr(item, field, value)
+        item.template_name, item.template_cruid = template
         item.name = name
         item.mesh = mesh
-        item.base_mesh = source.base_mesh or (
-            source.mesh if mesh != source.mesh else ""
-        )
-        item.mesh_collection, item.mesh_collection_name = holder, holder.name
+        item.base_mesh = base
     _track_new_component(
         collection, len(state.components) - 1, name, "enttools-duplicated"
     )
@@ -618,12 +662,8 @@ def separate_renamed_meshes() -> int:
     """Give each renamed mesh its own mesh data and return the number of objects separated"""
     separated = 0
     for collection in bpy.data.collections:
-        state = getattr(collection, "cp77_entity_state", None)
-        if (
-            state is None
-            or not state.initialized
-            or appearance_record(collection) is None
-        ):
+        state = owner_records(collection)
+        if state is None or not state.fields_filled:
             continue
         for item in state.components:
             holder = item.mesh_collection
@@ -634,7 +674,7 @@ def separate_renamed_meshes() -> int:
                 or holder.name == item.mesh_collection_name
             ):
                 continue
-            for obj in component_objects(collection, item.name):
+            for obj in component_objects(item):
                 if obj.type == "MESH" and obj.data.users > 1:
                     obj.data = obj.data.copy()
                     separated += 1

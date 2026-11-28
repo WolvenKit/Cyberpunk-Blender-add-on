@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from bpy.types import Menu
 
+from ...blender.entity.records import component_objects
 from ...gltf.submesh import submesh_index_for_object
 from ..blender import apply, mesh_appearance
-from ..blender.scene import component_objects
 from ..operators.appearances import CP77_OT_EntityRemoveMeshAppearance
 from ..operators.components import (
     CP77_OT_EntityDuplicateComponent,
@@ -19,8 +19,8 @@ PART_CONTEXT_KEY = "cp77_entity_part"
 
 
 def _component_objects(context):
-    collection, item, _index = current_component(context)
-    return component_objects(collection, item.name) if item is not None else ()
+    _collection, item, _index = current_component(context)
+    return component_objects(item) if item is not None else ()
 
 
 class CP77_MT_EntityComponentMore(Menu):

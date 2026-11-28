@@ -2,33 +2,18 @@ from __future__ import annotations
 
 import zlib
 
-import bpy
 from bpy.props import (
-    BoolProperty,
     CollectionProperty,
     EnumProperty,
     IntProperty,
-    PointerProperty,
     StringProperty,
 )
 from bpy.types import PropertyGroup
 
-from ..entity.model.component_types import MESH_TYPES, TYPE_LABELS
-from .handlers.property_updates import field_changed, tools_changed
+from .handlers.property_updates import tools_changed
 from .runtime.scene_cache import entity_index
 from .runtime.updates import updates_suspended
 from .services.selection import appearance_choices
-
-TYPE_ITEMS = tuple((key, TYPE_LABELS[key], MESH_TYPES[key]) for key in MESH_TYPES)
-
-
-def _field_changed(field):
-    def update(self, context):
-        if updates_suspended():
-            return
-        field_changed(context, self, field)
-
-    return update
 
 
 def _tools_changed(field):
@@ -75,70 +60,6 @@ def _appearance_items(self, context):
     return _cached_items(self, "appearance", appearance_choices(self.entity))
 
 
-class CP77EntityComponentState(PropertyGroup):
-    key_name: StringProperty(options={"HIDDEN"})
-    key_cruid: StringProperty(options={"HIDDEN"})
-    template_name: StringProperty(options={"HIDDEN"})
-    template_cruid: StringProperty(options={"HIDDEN"})
-    name: StringProperty(
-        name="Name",
-        description="The component's name in the appearance (name)",
-        update=_field_changed("name"),
-    )
-    enabled: BoolProperty(
-        name="Enabled",
-        default=True,
-        description="isEnabled",
-        update=_field_changed("enabled"),
-    )
-    type_key: EnumProperty(
-        name="Type", items=TYPE_ITEMS, update=_field_changed("type_key")
-    )
-    mesh: StringProperty(options={"HIDDEN"})
-    mesh_collection: PointerProperty(type=bpy.types.Collection, name="Mesh")
-    mesh_collection_name: StringProperty(options={"HIDDEN"})
-    base_mesh: StringProperty(
-        name="Base Mesh",
-        description="The game mesh this mesh is exported over (a copy of it is made under the new name)",
-    )
-    mesh_appearance: StringProperty(
-        name="Mesh Appearance",
-        description="meshAppearance",
-        update=_field_changed("mesh_appearance"),
-    )
-    chunk_mask: StringProperty(options={"HIDDEN"})
-    attach_target: StringProperty(
-        name="Attach To",
-        description="parentTransform bindName",
-        update=_field_changed("attach"),
-    )
-    attach_slot: StringProperty(
-        name="Slot",
-        description="parentTransform slotName",
-        update=_field_changed("attach"),
-    )
-    skin_target: StringProperty(
-        name="Deform With",
-        description="skinning bindName",
-        update=_field_changed("skin"),
-    )
-    removed: BoolProperty(options={"HIDDEN"})
-    applied: StringProperty(options={"HIDDEN"})
-
-
-class CP77EntityAppearanceState(PropertyGroup):
-    initialized: BoolProperty(options={"HIDDEN"})
-    name: StringProperty(name="Appearance")
-    entry_name: StringProperty(
-        name="Entry Name", description="The entity's appearance entry name (name)"
-    )
-    source_name: StringProperty(options={"HIDDEN"})
-    origin: StringProperty(options={"HIDDEN"})
-    is_default: BoolProperty(options={"HIDDEN"})
-    removed: BoolProperty(options={"HIDDEN"})
-    components: CollectionProperty(type=CP77EntityComponentState)
-
-
 class CP77EntityChoice(PropertyGroup):
     name: StringProperty()
 
@@ -159,6 +80,14 @@ class CP77EntityToolsState(PropertyGroup):
     component_index: IntProperty(
         name="Component", default=0, min=0, update=_tools_changed("component_index")
     )
+    entity_component_index: IntProperty(
+        name="Entity Component",
+        default=0,
+        min=0,
+        update=_tools_changed("entity_component_index"),
+    )
+    # "ENTITY" while the selected component is one of the entity's own.
+    component_owner: StringProperty(options={"HIDDEN"})
     issues: CollectionProperty(type=CP77EntityIssue)
     issue_index: IntProperty(default=0, min=0, update=_tools_changed("issue_index"))
     attach_choices: CollectionProperty(type=CP77EntityChoice)
@@ -168,8 +97,6 @@ class CP77EntityToolsState(PropertyGroup):
 
 
 ENTITY_PROPERTY_CLASSES = (
-    CP77EntityComponentState,
-    CP77EntityAppearanceState,
     CP77EntityChoice,
     CP77EntityIssue,
     CP77EntityToolsState,

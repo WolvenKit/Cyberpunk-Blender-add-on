@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import os
 
 from ...assetio.paths import depot_path_key
 from ...assetio.values import (
@@ -12,6 +13,7 @@ from ...assetio.values import (
     resource_path_text,
 )
 from ..model.edits import EntityEdit
+from ..model.records import AppearanceRow, entry_prefix
 from .document import AppearanceDocument, EntityDocument
 
 
@@ -77,24 +79,58 @@ def refresh_dependencies(
                 )
 
 
+def _template_entry(entries, depot: str) -> dict | None:
+    """An entry of the same .app to copy for a new one, else any entry"""
+    return next(
+        (entry for entry in entries if _entry_key(entry)[0] == depot),
+        entries[0] if entries else None,
+    )
+
+
+def _new_entry_name(ent: EntityDocument, edit: EntityEdit, app_name: str) -> str:
+    stem = os.path.basename(edit.ent_path)
+    if stem.casefold().endswith(".ent.json"):
+        stem = stem[: -len(".ent.json")]
+    rows = tuple(
+        AppearanceRow(
+            cname_text(entry.get("name")),
+            cname_text(entry.get("appearanceName")),
+            "",
+            resource_path_text(entry.get("appearanceResource")),
+        )
+        for entry in ent.entries()
+    )
+    return entry_prefix(rows, stem) + app_name
+
+
+def _entry_key(entry: dict) -> tuple[str, str]:
+    """An entry's .app and appearance: two .app files can hold appearances of the same name"""
+    return (
+        depot_path_key(resource_path_text(entry.get("appearanceResource"))),
+        cname_text(entry.get("appearanceName")),
+    )
+
+
 def sync_entity_entries(
     ent: EntityDocument,
     edit: EntityEdit,
     *,
-    app_depot: str,
-    source_app_depot: str,
+    app_depots: dict[str, str],
     keep_all: bool,
 ) -> None:
-    """Make the .ent list the edit's appearances, pointing at app_depot"""
+    """Make the .ent list the edit's appearances, each pointing at its .app's edited copy (app_depots by source)"""
     root = ent.root
     entries = root.setdefault("appearances", [])
-    by_appearance = {
-        cname_text(entry.get("appearanceName")): entry for entry in entries
-    }
+    source_entry_names = {cname_text(entry.get("name")) for entry in entries}
+    by_key = {_entry_key(entry): entry for entry in entries}
+    kept = set()
     for appearance in edit.appearances:
-        entry = by_appearance.get(appearance.name)
+        depot = depot_path_key(appearance.app_depot)
+        entry = by_key.get((depot, appearance.name))
         if entry is None:
-            source = by_appearance.get(appearance.source_name)
+            source = by_key.get((depot, appearance.source_name)) or _template_entry(
+                entries, depot
+            )
             if source is None:
                 raise KeyError(
                     f"Appearance '{appearance.source_name}' has no entry in the entity"
@@ -103,38 +139,49 @@ def sync_entity_entries(
             entry["appearanceName"] = cname_entry(
                 appearance.name, entry.get("appearanceName")
             )
+            if by_key.get((depot, appearance.source_name)) is None:
+                # An .app appearance no entry listed is named the way the entity names its entries.
+                entry["name"] = cname_entry(
+                    appearance.entry_name or _new_entry_name(ent, edit, appearance.name),
+                    entry.get("name"),
+                )
             entries.append(entry)
-            by_appearance[appearance.name] = entry
+            by_key[(depot, appearance.name)] = entry
         if (
             appearance.entry_name
             and cname_text(entry.get("name")) != appearance.entry_name
         ):
             entry["name"] = cname_entry(appearance.entry_name, entry.get("name"))
-    kept_names = {appearance.name for appearance in edit.appearances}
+        kept.add((depot, appearance.name))
+    removed = {
+        (depot_path_key(depot), name) for depot, name in edit.removed_appearances
+    }
     root["appearances"] = [
         entry
         for entry in entries
-        if cname_text(entry.get("appearanceName")) not in edit.removed_appearances
-        and (keep_all or cname_text(entry.get("appearanceName")) in kept_names)
+        if _entry_key(entry) not in removed
+        and (keep_all or _entry_key(entry) in kept)
     ]
-    source_key = depot_path_key(source_app_depot)
+    written = {depot_path_key(source): depot for source, depot in app_depots.items()}
     for entry in root["appearances"]:
         resource = entry.get("appearanceResource")
-        if depot_path_key(resource_path_text(resource)) == source_key:
+        depot = written.get(depot_path_key(resource_path_text(resource)))
+        if depot is not None:
             flags = (
                 resource.get("Flags", "Default")
                 if isinstance(resource, dict)
                 else "Default"
             )
-            entry["appearanceResource"] = resource_path_entry(app_depot, flags)
+            entry["appearanceResource"] = resource_path_entry(depot, flags)
     entry_names = [cname_text(entry.get("name")) for entry in root["appearances"]]
     current = cname_or_empty(root.get("defaultAppearance"))
     if current == "random":
         return
     if edit.default_appearance and edit.default_appearance in entry_names:
         default = edit.default_appearance
-    elif current and current not in entry_names:
-        # The default's entry left the entity; the first remaining appearance takes its place.
+    elif current in source_entry_names and current not in entry_names:
+        # The default's entry left the entity; the first remaining appearance takes its place. A default naming no
+        # entry (Royce's "none") stays as it is.
         default = entry_names[0] if entry_names else ""
     else:
         return

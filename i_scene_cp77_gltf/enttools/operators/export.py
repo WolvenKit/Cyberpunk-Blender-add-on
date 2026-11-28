@@ -7,8 +7,8 @@ from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 from bpy_extras.io_utils import ExportHelper
 
+from ...blender.entity.records import appearance_record, entity_record
 from ...blender.operator_results import execute_operation
-from ..blender.scene import appearance_record
 from ..model.requests import EntityExportRequest
 from ..runtime.scene_cache import entity_index
 from ..services.export import export_entity
@@ -17,7 +17,7 @@ from ..services.export import export_entity
 class CP77_OT_EntityExport(Operator, ExportHelper):
     bl_idname = "cp77.entity_export"
     bl_label = "Export Entity"
-    bl_description = "Write the entity's .ent.json and .app.json and the edited meshes"
+    bl_description = "Write the entity's .ent.json and .app.json and its edited meshes, or all of them"
     bl_options = {"REGISTER"}
 
     filename_ext = ".ent.json"
@@ -31,6 +31,11 @@ class CP77_OT_EntityExport(Operator, ExportHelper):
         name="Edited Meshes",
         description="Write meshes changed since import over the .glb they came from",
         default=True,
+    )
+    all_meshes: BoolProperty(
+        name="All Meshes",
+        description="Write every mesh of the exported appearances over the .glb it came from, edited or not",
+        default=False,
     )
     all_appearances: BoolProperty(
         name="All Appearances",
@@ -46,12 +51,11 @@ class CP77_OT_EntityExport(Operator, ExportHelper):
     @classmethod
     def poll(cls, context):
         tools = getattr(context.scene, "cp77_entity_tools", None)
-        return tools is not None and bool(entity_index().collections(tools.entity))
+        return tools is not None and entity_index().entity(tools.entity) is not None
 
     def invoke(self, context, event):
-        record = appearance_record(
-            entity_index().collections(context.scene.cp77_entity_tools.entity)[0]
-        )
+        import_id = context.scene.cp77_entity_tools.entity
+        record = entity_record(entity_index().entity(import_id))
         name = os.path.basename(record.ent_path)
         stem = (
             name[: -len(".ent.json")]
@@ -61,8 +65,13 @@ class CP77_OT_EntityExport(Operator, ExportHelper):
         self.filepath = os.path.join(
             os.path.dirname(record.ent_path), f"{stem}_edit.ent.json"
         )
-        if not self.appearances_folder:
-            self.appearances_folder = os.path.dirname(record.app_path)
+        app_paths = {
+            appearance_record(collection).app_path
+            for collection in entity_index().collections(import_id)
+        }
+        # Several .app files are each written beside their own, so only one picks the folder.
+        if not self.appearances_folder and len(app_paths) == 1:
+            self.appearances_folder = os.path.dirname(next(iter(app_paths)))
         return super().invoke(context, event)
 
     def execute(self, context):
@@ -70,6 +79,7 @@ class CP77_OT_EntityExport(Operator, ExportHelper):
             filepath=self.filepath,
             overwrite=self.overwrite_imported,
             edited_meshes=self.edited_meshes,
+            all_meshes=self.all_meshes,
             all_appearances=self.all_appearances,
             appearances_folder=bpy.path.abspath(self.appearances_folder)
             if self.appearances_folder

@@ -4,8 +4,9 @@ import bpy
 from bpy.app.handlers import persistent
 
 from ...blender.identity import rna_is_live
+from ...blender.mesh_appearances import mesh_appearance_edits
 from ..blender.mesh_appearance import ComponentView, scan_component
-from ..blender.scene import EntityIndex, scan_entities
+from ..blender.scene import EntityIndex, build_entity_index
 
 # The entity index and the collection count it was built at.
 _INDEX: list = [None, -1]
@@ -26,28 +27,29 @@ def entity_index() -> EntityIndex:
     if (
         index is None
         or count != len(bpy.data.collections)
-        or not all(
-            rna_is_live(collection)
-            for ref in index.entities
-            for collection in ref.collections
-        )
+        or not all(rna_is_live(ref.collection) for ref in index.entities)
     ):
-        index = scan_entities()
+        index = build_entity_index()
         _INDEX[:] = (index, len(bpy.data.collections))
     return index
 
 
-def component_view(collection, name: str) -> ComponentView:
+def component_view_stale(item, view: ComponentView) -> bool:
+    """Whether the Mesh panel changed the component's mesh appearances since view was made"""
+    return mesh_appearance_edits(item.mesh_collection) != view.edits
+
+
+def component_view(collection, item) -> ComponentView:
     """What the panel shows of one component"""
     key = (
         collection.session_uid,
-        name,
+        item.name,
         len(collection.all_objects),
         len(bpy.data.objects),
         len(bpy.data.collections),
     )
     view = _VIEW[1]
     if _VIEW[0] != key or not all(rna_is_live(obj) for obj in view.objects):
-        view = scan_component(collection, name)
+        view = scan_component(item)
         _VIEW[:] = (key, view)
     return view

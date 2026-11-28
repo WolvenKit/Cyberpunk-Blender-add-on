@@ -10,5 +10,6 @@ class EntityExportRequest:
     filepath: str
     overwrite: bool
     edited_meshes: bool
+    all_meshes: bool
     all_appearances: bool
     appearances_folder: str

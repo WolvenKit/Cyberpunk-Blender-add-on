@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ...assetio.documents import load_json_payload
 from ...assetio.paths import (
+    depot_path_key,
     normalize_local_path,
     same_local_path,
     split_source_tree_root,
@@ -19,8 +20,14 @@ from ..domain.appearances import (
     remove_appearance,
     sync_entity_entries,
 )
-from ..domain.components import apply_appearance_edit, component_key, document_cruids
-from ..domain.document import AppearanceDocument, EntityDocument
+from ..domain.components import (
+    apply_appearance_edit,
+    apply_entity_edit,
+    component_key,
+    document_cruids,
+    entity_cruids,
+)
+from ..domain.document import EMPTY_APP, AppearanceDocument, EntityDocument
 from ..domain.validation import validate
 from ..model.edits import EntityEdit, ExportTarget, ValidationIssue
 
@@ -62,17 +69,6 @@ def _require_raw(path: str):
     return layout
 
 
-def _source_app_depot(ent: EntityDocument, edit: EntityEdit) -> str:
-    for appearance in edit.appearances:
-        entry = ent.entry_for(appearance.source_name) or ent.entry_for(appearance.name)
-        if entry is not None:
-            return resource_path_text(entry.get("appearanceResource"))
-    layout = project_layout_for(edit.app_path)
-    if layout is None:
-        raise ValueError(f"{edit.app_path} is not inside a WolvenKit project")
-    return layout.depot_path_for(edit.app_path)
-
-
 def _replaced_meshes(source: AppearanceDocument, appearance_edit) -> dict[str, str]:
     current = {
         component_key(pair.listed): resource_path_text(pair.listed.get("mesh"))
@@ -91,6 +87,45 @@ def _json_bytes(document: dict) -> bytes:
     return json.dumps(document, indent=2, ensure_ascii=False).encode("utf-8")
 
 
+def _app_depot(app_path: str) -> str:
+    layout = project_layout_for(app_path)
+    if layout is None:
+        raise ValueError(f"{app_path} is not inside a WolvenKit project")
+    return layout.depot_path_for(app_path)
+
+
+def _app_sources(edit: EntityEdit) -> tuple[str, ...]:
+    """The source .app of each exported appearance, each once, in the edit's order"""
+    return tuple(dict.fromkeys(appearance.app_path for appearance in edit.appearances))
+
+
+def _edited_app(edit: EntityEdit, source: str, target: ExportTarget, layout, written):
+    """The source .app with its appearances' edits, and the depot path of the edited copy"""
+    group = tuple(appearance for appearance in edit.appearances if appearance.app_path == source)
+    source_depot = group[0].app_depot or _app_depot(source)
+    app_source = _load(source)
+    source_app = AppearanceDocument(app_source)
+    app = AppearanceDocument(json.loads(json.dumps(app_source)))
+    for appearance in group:
+        if appearance.name not in app.appearance_names():
+            duplicate_appearance(app, appearance.source_name, appearance.name)
+    source_key = depot_path_key(source_depot)
+    for depot, name in edit.removed_appearances:
+        if depot_path_key(depot) == source_key:
+            remove_appearance(app, name)
+    for appearance in group:
+        apply_appearance_edit(app, appearance, taken_cruids=document_cruids(app))
+        refresh_dependencies(
+            app, appearance.name, _replaced_meshes(source_app, appearance)
+        )
+    if not (target.overwrite or target.all_appearances):
+        keep_appearances(app, frozenset(appearance.name for appearance in group))
+    depot = source_depot if target.overwrite else layout.depot_path_for(written)
+    if not target.overwrite:
+        app.document["Header"]["ArchiveFileName"] = layout.archive_file(depot)
+    return group, source_depot, app, source_app, depot
+
+
 def build_export_payloads(
     edit: EntityEdit,
     target: ExportTarget,
@@ -99,83 +134,82 @@ def build_export_payloads(
     base_copies: tuple[BaseCopy, ...],
 ) -> ExportPayloads:
     ent_source = _load(edit.ent_path)
-    app_source = _load(edit.app_path)
+    sources = _app_sources(edit)
+    targets = dict(target.app_paths)
     if target.overwrite:
-        ent_path, app_path = edit.ent_path, edit.app_path
+        ent_path, ent_layout = edit.ent_path, None
+        targets = {source: source for source in sources}
+        layouts = dict.fromkeys(sources)
     else:
-        ent_layout, app_layout = (
-            _require_raw(target.ent_path),
-            _require_raw(target.app_path),
-        )
+        ent_layout = _require_raw(target.ent_path)
+        layouts = {source: _require_raw(targets[source]) for source in sources}
         # Absolute from here on: a relative spelling of the imported file is still the imported file.
-        ent_path, app_path = (
-            normalize_local_path(target.ent_path),
-            normalize_local_path(target.app_path),
-        )
-        sources = (
+        ent_path = normalize_local_path(target.ent_path)
+        targets = {source: normalize_local_path(targets[source]) for source in sources}
+        originals = (
             normalize_local_path(edit.ent_path),
-            normalize_local_path(edit.app_path),
+            *(normalize_local_path(source) for source in sources),
         )
         if any(
-            same_local_path(path, source)
-            for path in (ent_path, app_path)
-            for source in sources
+            same_local_path(path, original)
+            for path in (ent_path, *targets.values())
+            for original in originals
         ):
             raise ValueError(OVERWRITE_MESSAGE)
 
-    source_app = AppearanceDocument(app_source)
-    app = AppearanceDocument(json.loads(json.dumps(app_source)))
     ent = EntityDocument(ent_source)
-    source_app_depot = _source_app_depot(ent, edit)
-
-    for appearance in edit.appearances:
-        if appearance.name not in app.appearance_names():
-            duplicate_appearance(app, appearance.source_name, appearance.name)
-    for name in edit.removed_appearances:
-        remove_appearance(app, name)
-    for appearance in edit.appearances:
-        apply_appearance_edit(app, appearance, taken_cruids=document_cruids(app))
-        refresh_dependencies(
-            app, appearance.name, _replaced_meshes(source_app, appearance)
-        )
-    keep_all = target.overwrite or target.all_appearances
-    if not keep_all:
-        keep_appearances(
-            app, frozenset(appearance.name for appearance in edit.appearances)
-        )
-    app_depot = (
-        source_app_depot if target.overwrite else app_layout.depot_path_for(app_path)
-    )
+    apply_entity_edit(ent, edit, taken_cruids=entity_cruids(ent))
+    edited = [
+        _edited_app(edit, source, target, layouts[source], targets[source])
+        for source in sources
+    ]
     sync_entity_entries(
         ent,
         edit,
-        app_depot=app_depot,
-        source_app_depot=source_app_depot,
-        keep_all=keep_all,
+        app_depots={source_depot: depot for _group, source_depot, _app, _source, depot in edited},
+        keep_all=target.overwrite or target.all_appearances,
     )
 
-    issues = validate(
-        app,
-        ent,
-        edit,
-        source_app=source_app,
-        source_ent=EntityDocument(load_json_payload(edit.ent_path)),
-    )
+    source_ent = EntityDocument(load_json_payload(edit.ent_path))
+    issues = {
+        issue
+        for group, _source_depot, app, source_app, _depot in edited
+        for issue in validate(
+            app,
+            ent,
+            replace(edit, appearances=group),
+            source_app=source_app,
+            source_ent=source_ent,
+        )
+    }
+    if not edited:
+        issues.update(
+            validate(EMPTY_APP, ent, edit, source_app=EMPTY_APP, source_ent=source_ent)
+        )
     if issues:
-        return ExportPayloads({}, issues)
+        return ExportPayloads(
+            {},
+            tuple(
+                sorted(
+                    issues,
+                    key=lambda issue: (issue.appearance, issue.component, issue.message),
+                )
+            ),
+        )
 
     if not target.overwrite:
         ent.document["Header"]["ArchiveFileName"] = ent_layout.archive_file(
             ent_layout.depot_path_for(ent_path)
         )
-        app.document["Header"]["ArchiveFileName"] = app_layout.archive_file(app_depot)
-    files = {ent_path: _json_bytes(ent.document), app_path: _json_bytes(app.document)}
+    files = {ent_path: _json_bytes(ent.document)}
+    for (source, (_group, _source_depot, app, _source, _depot)) in zip(sources, edited):
+        files[targets[source]] = _json_bytes(app.document)
     for mesh in meshes:
         files[mesh.glb_path] = mesh.payload
     if base_copies:
-        source_layout = project_layout_for(edit.app_path)
+        source_layout = project_layout_for(edit.ent_path)
         if source_layout is None:
-            raise ValueError(f"{edit.app_path} is not inside a WolvenKit project")
+            raise ValueError(f"{edit.ent_path} is not inside a WolvenKit project")
         for copy_ in base_copies:
             # A base copy that already exists may already hold the author's WolvenKit import; it is never rewritten.
             files.update(

@@ -5,7 +5,8 @@ from collections import Counter
 from dataclasses import replace
 
 from ...assetio.cruids import new_cruid, rebuild_cruid_dict
-from ...assetio.handles import hand_over_definitions
+from ...assetio.handles import document_dicts, hand_over_definitions, reference_counts
+from ...assetio.transform_values import world_transform_entry
 from ...assetio.values import (
     cname_entry,
     cname_or_empty,
@@ -15,18 +16,31 @@ from ...assetio.values import (
     resource_path_text,
 )
 from ..model.component_types import MESH_TYPES, SKINNED_TYPES, type_key
-from ..model.edits import AppearanceEdit, Binding, ComponentEdit, ComponentKey
+from ..model.edits import (
+    AppearanceEdit,
+    Binding,
+    ComponentEdit,
+    ComponentKey,
+    LightEdit,
+    Placement,
+)
 from .chunks import mask_text, parse_mask
 from .document import (
     AppearanceDocument,
     ComponentPair,
+    EntityDocument,
     binding_of,
     component_name,
     skin_of,
 )
+from .lights import edited_light_data, static_light_settings
 
 _VISUAL_CONTROLLER = "entVisualControllerComponent"
 _HARD_BINDING = "entHardTransformBinding"
+# The light fields edited_light_data writes; its flicker settings live in one flicker struct.
+_LIGHT_FIELDS = frozenset(
+    key for key in static_light_settings({}) if not key.startswith("flicker")
+) | {"flicker"}
 _SKINNING_BINDING = "entSkinningBinding"
 _EDITED_KEYS = frozenset(
     {
@@ -67,17 +81,6 @@ def component_edit_from(pair: ComponentPair, handles) -> ComponentEdit | None:
     )
 
 
-def _walk(value):
-    stack = [value]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            yield current
-            stack.extend(current.values())
-        elif isinstance(current, list):
-            stack.extend(current)
-
-
 def document_cruids(app: AppearanceDocument) -> set[str]:
     """Every component id in the document"""
     return {
@@ -90,6 +93,16 @@ def document_cruids(app: AppearanceDocument) -> set[str]:
         for name in app.appearance_names()
         for chunk in (app.package(name) or {}).get("Chunks") or ()
         if isinstance(chunk, dict) and "id" in chunk
+    }
+
+
+def entity_cruids(ent: EntityDocument) -> set[str]:
+    """Every id of the entity's own components"""
+    return {
+        str(copy_["id"])
+        for pair in ent.components()
+        for copy_ in (pair.listed, pair.compiled)
+        if copy_ is not None and "id" in copy_
     }
 
 
@@ -236,6 +249,41 @@ class _AppearanceEditor:
                 self._drop(pair, "skinning")
             else:
                 self._set_binding(pair, "skinning", _SKINNING_BINDING, skin, None)
+        if edit.placement is not None:
+            self.place(
+                pair, edit.placement, visual_scale=edit.type_key not in SKINNED_TYPES
+            )
+
+    def place(
+        self, pair: ComponentPair, placement: Placement, *, visual_scale: bool
+    ) -> None:
+        """Write the component's localTransform and, for a mesh, its visualScale"""
+        w, x, y, z = placement.orientation
+        unit = all(abs(value - 1.0) <= 1e-6 for value in placement.scale)
+        for copy_ in _copies(pair):
+            copy_["localTransform"] = world_transform_entry(
+                placement.position, (x, y, z, w)
+            )
+            if visual_scale and ("visualScale" in copy_ or not unit):
+                copy_["visualScale"] = {
+                    "$type": "Vector3",
+                    **dict(zip("XYZ", (float(value) for value in placement.scale))),
+                }
+
+    def light(self, edit: LightEdit) -> None:
+        """Write a light component's game settings and placement"""
+        pair = self.find(edit.key)
+        if pair is None:
+            raise KeyError(
+                f"Light '{edit.key.name}' is not in appearance '{self.appearance}'"
+            )
+        settings = dict(edit.settings)
+        for copy_ in _copies(pair):
+            for key, value in edited_light_data(copy_, settings).items():
+                if key in _LIGHT_FIELDS and value != copy_.get(key):
+                    copy_[key] = value
+        if edit.placement is not None:
+            self.place(pair, edit.placement, visual_scale=False)
 
     def _change_type(self, pair: ComponentPair, new_key: str) -> None:
         red_type = MESH_TYPES[new_key]
@@ -260,13 +308,6 @@ class _AppearanceEditor:
         for copy_ in _copies(pair):
             copy_.pop(key, None)
 
-    def _reference_counts(self) -> Counter:
-        return Counter(
-            str(node["HandleRefId"])
-            for node in _walk(self.app.document)
-            if "HandleRefId" in node
-        )
-
     def _shared_outside(self, pair: ComponentPair, key: str) -> bool:
         """Whether the pair's binding handle is also referenced by something other than the pair's other copy"""
         handle_ids = {
@@ -280,13 +321,13 @@ class _AppearanceEditor:
             for copy_ in _copies(pair)
             if isinstance(copy_.get(key), dict) and "HandleRefId" in copy_[key]
         )
-        counts = self._reference_counts()
+        counts = reference_counts(self.app.document)
         return any(
             counts[handle_id] > own_references[handle_id] for handle_id in handle_ids
         )
 
     def _binding_template(self, binding_type: str) -> dict:
-        for node in _walk(self.app.document):
+        for node in document_dicts(self.app.document):
             data = node.get("Data") if "HandleId" in node else None
             if isinstance(data, dict) and data.get("$type") == binding_type:
                 return copy.deepcopy(data)
@@ -325,6 +366,8 @@ class _AppearanceEditor:
             if referrer is not None:
                 referrer[key] = self.app.handles.reference(handle["HandleId"])
         data["bindName"] = cname_entry(target, data.get("bindName"))
+        if data.get("enabled", 1) == 0:
+            data["enabled"] = 1
         if slot is not None:
             data["slotName"] = cname_entry(slot or "None", data.get("slotName"))
 
@@ -340,34 +383,83 @@ def _follow_renames(edit: ComponentEdit, renames: dict[str, str]) -> ComponentEd
     return replace(edit, attach=attach, skin=skin)
 
 
+class _EntityEditor(_AppearanceEditor):
+    """Edits the entity's own components, held in the .ent's components and compiled data"""
+
+    def __init__(self, ent: EntityDocument, taken_cruids: set[str]):
+        self.app = ent
+        self.appearance = ""
+        self.taken_cruids = taken_cruids
+        self.definition = ent.root
+        compiled = ent.root.get("compiledData")
+        self.package = compiled.get("Data") if isinstance(compiled, dict) else None
+        self.structure_changed = False
+
+    def pairs(self) -> tuple[ComponentPair, ...]:
+        return self.app.components()
+
+    def find_template(self, key: ComponentKey) -> ComponentPair | None:
+        return self.find(key)
+
+    def _type_template(self, red_type: str) -> dict | None:
+        return next(
+            (
+                pair.listed
+                for pair in self.pairs()
+                if pair.listed.get("$type") == red_type
+            ),
+            None,
+        )
+
+
 def apply_appearance_edit(
     app: AppearanceDocument, edit: AppearanceEdit, *, taken_cruids: set[str]
 ) -> None:
-    editor = _AppearanceEditor(app, edit.name, taken_cruids)
-    final_names = {component.name for component in edit.components}
+    _apply_edits(
+        _AppearanceEditor(app, edit.name, taken_cruids),
+        edit.components,
+        edit.removed,
+        edit.lights,
+        f"appearance '{edit.name}'",
+    )
+
+
+def apply_entity_edit(ent: EntityDocument, edit, *, taken_cruids: set[str]) -> None:
+    """Write the edits of the entity's own components into the .ent"""
+    _apply_edits(
+        _EntityEditor(ent, taken_cruids),
+        edit.components,
+        edit.removed_components,
+        edit.lights,
+        "the entity",
+    )
+
+
+def _apply_edits(editor, components, removed, lights, owner: str) -> None:
+    final_names = {component.name for component in components}
     renames = {
         component.key.name: component.name
-        for component in edit.components
+        for component in components
         if component.key is not None
         and component.key.name != component.name
         and component.key.name not in final_names
     }
-    for key in edit.removed:
+    for key in removed:
         pair = editor.find(key)
         if pair is not None:
             editor.remove(pair)
-    for component in edit.components:
+    for component in components:
         if component.key is None:
             continue
         pair = editor.find(component.key)
         if pair is None:
             raise KeyError(
-                f"Component '{component.key.name}' is not in appearance '{edit.name}'"
+                f"Component '{component.key.name}' is not in {owner}"
             )
         if component_name(pair.listed) != component.name:
             editor.rename(pair, component.name)
         editor.update(pair, _follow_renames(component, renames))
-    for component in edit.components:
+    for component in components:
         if component.key is not None:
             continue
         template = (
@@ -382,5 +474,7 @@ def apply_appearance_edit(
         editor.update(
             editor.add(template, component.name), _follow_renames(component, renames)
         )
+    for light in lights:
+        editor.light(light)
     if editor.structure_changed and editor.package is not None:
         rebuild_cruid_dict(editor.package)

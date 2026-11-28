@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from ...assetio.handles import HandleIndex
@@ -7,6 +8,10 @@ from ...assetio.values import cname_or_empty, cname_text, handle_data
 from ..model.edits import Binding
 
 RIG_COMPONENT_TYPE = "entAnimatedComponent"
+# A binding to one of these names, when no component has it, holds to the entity's vehicle slots.
+DEFAULT_SLOT_OWNERS = ("vehicle_slots", "slots")
+VEHICLE_SLOT_COMPONENTS = ("vehicle_slots", "slot", "slots")
+RIG_BINDING = "deformation_rig"
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +97,10 @@ class AppearanceDocument:
         return _pair_components(listed, compiled)
 
 
+# The .app of an entity without appearances.
+EMPTY_APP = AppearanceDocument({"Data": {"RootChunk": {"appearances": []}}})
+
+
 class EntityDocument:
     def __init__(self, document: dict):
         self.document = document
@@ -122,13 +131,44 @@ class EntityDocument:
             handle_data(component) for component in self.root.get("components") or ()
         )
 
+    def components(self) -> tuple[ComponentPair, ...]:
+        """The entity's own components, each with its compiled copy"""
+        compiled = (self.root.get("compiledData") or {}).get("Data") or {}
+        return _pair_components(
+            list(self.root_components()),
+            [chunk for chunk in compiled.get("Chunks") or () if isinstance(chunk, dict)],
+        )
+
+
+def binding_disabled(data: dict) -> bool:
+    """Whether a binding is switched off, which leaves its component at the entity root"""
+    return data.get("enabled", 1) == 0
+
 
 def binding_of(component: dict, handles: HandleIndex) -> Binding | None:
+    """The component's parent binding, or None where it has none or it is disabled"""
     data = handles.resolve(component.get("parentTransform"))
     target = cname_or_empty(data.get("bindName")) if data else ""
-    if not target:
+    if not target or binding_disabled(data):
         return None
     return Binding(target, cname_or_empty(data.get("slotName")))
+
+
+def binding_target(
+    bind_name: str, components: Mapping[str, dict], is_bone: Callable[[str], bool]
+) -> str:
+    """What a binding to bind_name holds to: none, component, rig, slots, bone or unresolved"""
+    if not bind_name or bind_name == "None":
+        return "none"
+    if bind_name in components:
+        return "component"
+    if bind_name == RIG_BINDING:
+        return "rig"
+    if bind_name in DEFAULT_SLOT_OWNERS:
+        return "slots"
+    if is_bone(bind_name):
+        return "bone"
+    return "unresolved"
 
 
 def skin_of(component: dict, handles: HandleIndex) -> str:
@@ -136,22 +176,34 @@ def skin_of(component: dict, handles: HandleIndex) -> str:
     return cname_or_empty(data.get("bindName")) if data else ""
 
 
+def slot_lookup(slots) -> dict[str, dict]:
+    """Each slot entry by its name, the first of a name winning"""
+    lookup = {}
+    for entry in slots or ():
+        name = cname_or_empty(entry.get("slotName")) if isinstance(entry, dict) else ""
+        if name:
+            lookup.setdefault(name, entry)
+    return lookup
+
+
 def slot_names(component: dict) -> tuple[str, ...]:
-    return tuple(
-        name
-        for slot in component.get("slots") or ()
-        if isinstance(slot, dict)
-        for name in (cname_or_empty(slot.get("slotName")),)
-        if name
-    )
+    return tuple(slot_lookup(component.get("slots")))
+
+
+def entry_bone(entry: dict | None, slot: str) -> str:
+    """The bone a slot entry sits on, the slot's own name where the entry names none, or '' without an entry"""
+    if entry is None:
+        return ""
+    return cname_or_empty(entry.get("boneName")) or slot
+
+
+def slot_entry(component: dict, slot: str) -> dict | None:
+    return slot_lookup(component.get("slots")).get(slot)
 
 
 def slot_bone(component: dict, slot: str) -> str:
     """The bone a slot of a slot component sits on, or ''"""
-    for entry in component.get("slots") or ():
-        if isinstance(entry, dict) and cname_or_empty(entry.get("slotName")) == slot:
-            return cname_or_empty(entry.get("boneName"))
-    return ""
+    return entry_bone(slot_entry(component, slot), slot)
 
 
 def find_component(
