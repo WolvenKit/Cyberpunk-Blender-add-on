@@ -403,6 +403,11 @@ def _embed_state_machine_fields(
         )
 
 
+def feeds_a_link(node: Any) -> bool:
+    """Whether any of node's outputs is linked"""
+    return any(socket.is_linked for socket in getattr(node, "outputs", ()) or ())
+
+
 def take_unlisted_entries() -> list[dict[str, Any]]:
     """The encoded nodes containers left out of their lists since the last call, for the reference pass"""
     entries = list(_UNLISTED_ENTRIES)
@@ -417,20 +422,24 @@ def _embed_generic_nodes_container(
     if child_tree is None:
         return
     if "nodes" in data or _is_type(node, "State") or _is_type(node, "StateFrozen"):
-        # Nodes the source reached through links only stay out of the list; the reference pass writes them where a
-        # link first reaches them.
+        # Nodes the source reached through links only stay out of the list while a link reaches them, and the
+        # reference pass writes them there. An unlinked one is listed, disconnected, as game files keep such nodes.
         data["nodes"] = encode_tree_runtime_entries(
             child_tree,
             embed_containers=True,
             _stack=_stack,
-            predicate=lambda child: "red_source_unlisted" not in child,
+            predicate=lambda child: (
+                "red_source_unlisted" not in child or not feeds_a_link(child)
+            ),
         )
         _UNLISTED_ENTRIES.extend(
             encode_tree_runtime_entries(
                 child_tree,
                 embed_containers=True,
                 _stack=_stack,
-                predicate=lambda child: "red_source_unlisted" in child,
+                predicate=lambda child: (
+                    "red_source_unlisted" in child and feeds_a_link(child)
+                ),
             )
         )
 

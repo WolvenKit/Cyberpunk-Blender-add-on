@@ -11,6 +11,7 @@ class ParsedEntity:
     appearances_by_appearance: object
     appearances_by_name: object
     default_appearance: str
+    default_entry: str
     component_dicts: tuple
     component_data: tuple
     all_components: tuple

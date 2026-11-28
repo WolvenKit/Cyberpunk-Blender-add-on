@@ -13,8 +13,8 @@ class GlbImportOptions:
     hide_armatures: bool = True
     import_garmentsupport: bool = True
     appearances: tuple[str, ...] = ()
-    import_tracks: bool = True
     animation_target: Any = "AUTO"
+    keep_clip_length: bool = True
     content_kind: str | None = None
     bulk_import: bool = False
     collection_name: str = ""

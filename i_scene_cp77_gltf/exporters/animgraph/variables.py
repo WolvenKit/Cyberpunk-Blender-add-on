@@ -1,9 +1,11 @@
+import math
 from typing import Any
 
 import bpy
 
 from ...animation.model.animgraph.indices import cname
 from ...assetio.transform_values import encode_wkit_quaternion
+from ...bartmoss.quaternion import yaw_pitch_roll_from_xyzw
 from ...blender.animgraph.access import get_idprop
 from .tree_state import root_tree
 from .values import decode_optional, vector4
@@ -68,18 +70,24 @@ def encode_variable_entry(var: Any) -> dict[str, Any]:
             getattr(var, "default_vector", (0, 0, 0, 1)), quaternion_order="xyzw"
         )
 
-        data.setdefault("pitch", 0)
-        data.setdefault("roll", 0)
-        data.setdefault("yaw", 0)
+        yaw, pitch, roll = yaw_pitch_roll_from_xyzw(
+            getattr(var, "current_vector", (0, 0, 0, 1))
+        )
+        data["roll"] = math.degrees(roll)
+        data["pitch"] = math.degrees(pitch)
+        data["yaw"] = math.degrees(yaw)
     elif vt == "Transform":
-        if "default" not in data:
-            default_json = decode_optional(getattr(var, "default_json", ""), None)
-            if default_json is not None:
-                data["default"] = default_json
-        if "value" not in data:
-            current_json = decode_optional(getattr(var, "current_json", ""), None)
-            if current_json is not None:
-                data["value"] = current_json
+        for key, text in (
+            ("default", getattr(var, "default_json", "")),
+            ("value", getattr(var, "current_json", "")),
+        ):
+            value = decode_optional(text, None)
+            if value is None and str(text or "").strip():
+                raise ValueError(
+                    f"Variable {getattr(var, 'name', '')!r}: its {key} text isn't valid JSON"
+                )
+            if value is not None:
+                data[key] = value
 
     entry["Data"] = data
     handle_id = str(getattr(var, "handle_id", "") or entry.get("HandleId", "") or "")

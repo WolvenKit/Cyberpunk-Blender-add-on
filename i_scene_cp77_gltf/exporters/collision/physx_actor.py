@@ -1,16 +1,18 @@
 import re
 
-from mathutils import Vector
+import bpy
+from mathutils import Matrix, Vector
 
 from ...assetio.atomic import atomic_write_json
 from ...assetio.headers import cr2w_header, validate_physics_payload
-from ...assetio.values import cname_value, json_object
+from ...assetio.values import cname_entry, cname_value, json_object
+from ...blender.armature_bones import game_bone_name
 from ...blender.matrix import matrix_from_flat, safe_matrix_inverse
 from ...blender.physics.cooked_shapes import decode_cooked_geometry
 from ...core.log import get_logger
-from ...physics.domain.filters import filter_ui_signature, state_for_export
+from ...physics.domain.filters import state_for_export
 from ...physics.domain.resource_paths import normalize_phys_json_path
-from ...physics.model.resource import cooked_data_signature
+from ...redSpace.transforms import current_bone_model_transform_to_red
 from .errors import CollisionExportError
 
 _LOG = get_logger(__name__)
@@ -55,32 +57,24 @@ def _transform_payload(matrix):
     }
 
 
-def _source_filter_is_unchanged_null(shape, source_shape):
-    if not source_shape.get("filterDataWasNull"):
-        return False
-    source_signature = str(getattr(shape, "filter_source_signature", "") or "")
-    if not source_signature:
-        return False
-    current_signature = filter_ui_signature(
-        str(getattr(shape, "collision_preset", "") or "None"),
-        getattr(shape, "filter_group", ()),
-        getattr(shape, "filter_mask", ()),
-        getattr(shape, "filter_query", ()),
+def _mapped_bone(actor_item, obj_ref):
+    """The bone the actor's Target Bone binds the body to, and the body's frame in that bone's frame"""
+    armature = (
+        bpy.data.objects.get(actor_item.parent_armature)
+        if actor_item.use_bone_parent
+        else None
     )
-    return source_signature == current_signature
-
-
-def _source_geometry_if_unchanged(shape, source_shape):
-    geometry = source_shape.get("sourceGeometry")
-    if not isinstance(geometry, dict):
-        return None
-    if "sourceCookedDataSignature" not in source_shape:
-        return None
-    if source_shape.get("sourceCookedDataSignature") != cooked_data_signature(
-        getattr(shape, "cooked_data", "")
-    ):
-        return None
-    return geometry
+    bones = (
+        armature.data.bones
+        if armature is not None and armature.type == "ARMATURE"
+        else {}
+    )
+    bone = bones.get(actor_item.target_bone)
+    if bone is None:
+        return "None", Matrix.Identity(4)
+    bone_frame = Matrix(current_bone_model_transform_to_red(bone.matrix_local).tolist())
+    body = armature.matrix_world.inverted_safe() @ obj_ref.matrix_world
+    return game_bone_name(bone), bone_frame.inverted_safe() @ body
 
 
 def _decoded_cooked_geometry(shape_type, cooked_data):
@@ -170,7 +164,7 @@ def export_actor_item_to_phys(actor_item, filepath):
             mat_storage = "string"
 
         shape_handle_id = str(current_handle)
-        if _source_filter_is_unchanged_null(shape, source_shape):
+        if not shape.has_filter:
             filter_data_wrapper = None
             current_handle += 1
         else:
@@ -249,44 +243,37 @@ def export_actor_item_to_phys(actor_item, filepath):
             collider_data["radius"] = shape.dim_x
             collider_data["height"] = shape.dim_y * 2
         elif shape.shape_type == "CONVEX":
-            source_geometry = _source_geometry_if_unchanged(shape, source_shape)
-            if source_geometry is not None:
-                collider_data.update(source_geometry)
-            else:
-                geometry = _decoded_cooked_geometry("CONVEX", shape.cooked_data)
-                vertices = _vector3_array((geometry or {}).get("vertices", ()))
-                if not vertices:
-                    raise CollisionExportError(
-                        f"{obj_ref.name}: convex shape '{shape.name}' has no decodable cooked geometry"
-                    )
-                collider_data.update(
-                    {
-                        "compiledGeometryBuffer": None,
-                        "indexBuffer": [],
-                        "polygonVertices": [],
-                        "vertices": vertices,
-                    }
+            # The shape is its cooked data, which the native bridge decodes into the hull it holds.
+            geometry = _decoded_cooked_geometry("CONVEX", shape.cooked_data)
+            vertices = _vector3_array((geometry or {}).get("vertices", ()))
+            if not vertices:
+                raise CollisionExportError(
+                    f"{obj_ref.name}: convex shape '{shape.name}' has no decodable cooked geometry"
                 )
+            collider_data.update(
+                {
+                    "compiledGeometryBuffer": None,
+                    "indexBuffer": [],
+                    "polygonVertices": [],
+                    "vertices": vertices,
+                }
+            )
         elif shape.shape_type == "TRIANGLE":
-            source_geometry = _source_geometry_if_unchanged(shape, source_shape)
-            if source_geometry is not None:
-                collider_data.update(source_geometry)
-            else:
-                geometry = _decoded_cooked_geometry("TRIANGLE", shape.cooked_data)
-                vertices = _vector3_array((geometry or {}).get("vertices", ()))
-                indices = [int(value) for value in (geometry or {}).get("indices", ())]
-                if not vertices or not indices or len(indices) % 3:
-                    raise CollisionExportError(
-                        f"{obj_ref.name}: triangle shape '{shape.name}' has no decodable cooked geometry"
-                    )
-                collider_data.update(
-                    {
-                        "compiledGeometryBuffer": None,
-                        "indexBuffer": indices,
-                        "polygonVertices": [],
-                        "vertices": vertices,
-                    }
+            geometry = _decoded_cooked_geometry("TRIANGLE", shape.cooked_data)
+            vertices = _vector3_array((geometry or {}).get("vertices", ()))
+            indices = [int(value) for value in (geometry or {}).get("indices", ())]
+            if not vertices or not indices or len(indices) % 3:
+                raise CollisionExportError(
+                    f"{obj_ref.name}: triangle shape '{shape.name}' has no decodable cooked geometry"
                 )
+            collider_data.update(
+                {
+                    "compiledGeometryBuffer": None,
+                    "indexBuffer": indices,
+                    "polygonVertices": [],
+                    "vertices": vertices,
+                }
+            )
 
         colliders.append({"HandleId": shape_handle_id, "Data": collider_data})
 
@@ -304,6 +291,7 @@ def export_actor_item_to_phys(actor_item, filepath):
         basis = safe_matrix_inverse(frame) @ basis
     local_to_model = _transform_payload(basis)
     local_to_model["position"]["W"] = source_body.get("localPositionW", 0)
+    mapped_bone, bone_to_body = _mapped_bone(actor_item, obj_ref)
     com_orientation = source_params.get(
         "comOffsetOrientation", {"$type": "Quaternion", "i": 0, "j": 0, "k": 0, "r": 1}
     )
@@ -323,34 +311,8 @@ def export_actor_item_to_phys(actor_item, filepath):
                             "collisionShapes": colliders,
                             "isQueryBodyOnly": source_body.get("isQueryBodyOnly", 0),
                             "localToModel": local_to_model,
-                            "mappedBoneName": source_body.get(
-                                "mappedBoneName",
-                                {
-                                    "$type": "CName",
-                                    "$storage": "string",
-                                    "$value": "None",
-                                },
-                            ),
-                            "mappedBoneToBody": source_body.get(
-                                "mappedBoneToBody",
-                                {
-                                    "$type": "Transform",
-                                    "orientation": {
-                                        "$type": "Quaternion",
-                                        "i": 0,
-                                        "j": 0,
-                                        "k": 0,
-                                        "r": 1,
-                                    },
-                                    "position": {
-                                        "$type": "Vector4",
-                                        "W": 0,
-                                        "X": 0,
-                                        "Y": 0,
-                                        "Z": 0,
-                                    },
-                                },
-                            ),
+                            "mappedBoneName": cname_entry(mapped_bone),
+                            "mappedBoneToBody": _transform_payload(bone_to_body),
                             "name": _body_name(obj_ref, source_body),
                             "params": {
                                 "$type": "physicsSystemBodyParams",

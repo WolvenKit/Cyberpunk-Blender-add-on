@@ -1,22 +1,9 @@
 from typing import Any
 
+from ...assetio.handles import document_dicts
+
 NEW_PREFIX = "new:"
 _ID_KEYS = ("HandleId", "HandleRefId")
-
-
-def _walk(root: Any):
-    """Yield every dict in depth-first document order"""
-    stack: list[Any] = [root]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, dict):
-            yield current
-            children = [v for v in current.values() if isinstance(v, (dict, list))]
-        elif isinstance(current, list):
-            children = [v for v in current if isinstance(v, (dict, list))]
-        else:
-            continue
-        stack.extend(reversed(children))
 
 
 def finalize_new_handles(root_chunk: dict[str, Any]) -> dict[str, str]:
@@ -24,7 +11,7 @@ def finalize_new_handles(root_chunk: dict[str, Any]) -> dict[str, str]:
     maximum = 0
     order: list[str] = []
     seen = set()
-    for value in _walk(root_chunk):
+    for value in document_dicts(root_chunk):
         for key in _ID_KEYS:
             handle = value.get(key)
             if not isinstance(handle, str):
@@ -37,7 +24,7 @@ def finalize_new_handles(root_chunk: dict[str, Any]) -> dict[str, str]:
                 maximum = max(maximum, int(handle))
     mapping = {handle: str(maximum + 1 + index) for index, handle in enumerate(order)}
     if mapping:
-        for value in _walk(root_chunk):
+        for value in document_dicts(root_chunk):
             for key in _ID_KEYS:
                 handle = value.get(key)
                 if isinstance(handle, str) and handle in mapping:

@@ -110,8 +110,12 @@ def _variable_count_from_payload(payload: dict[str, Any]) -> int:
 
 
 def export_reversal_audit_for_payload(
-    tree: bpy.types.NodeTree, payload: dict[str, Any]
+    tree: bpy.types.NodeTree,
+    payload: dict[str, Any],
+    handle_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    """Check payload carries every runtime node, property and link of tree, reading new handles through handle_map"""
+    numbered = handle_map or {}
     root = root_tree(tree) or tree
     graph = _collect_payload_handle_graph(payload)
     defined = graph["defined"]
@@ -239,7 +243,7 @@ def export_reversal_audit_for_payload(
                     f"runtime node type is not animAnimNode_*: {handle} {red_type}",
                     "nodes",
                 )
-            entry = defined.get(handle)
+            entry = defined.get(numbered.get(handle, handle))
             if entry is None:
                 counters["nodesMissingInExport"] += 1
                 block(f"runtime node missing from export: {handle} {red_type}", "nodes")
@@ -363,6 +367,7 @@ def export_reversal_audit_for_payload(
                 path = str(get_attr(sock, "red_json_path", "") or "")
                 link_type = str(get_attr(sock, "red_link_type", "") or "")
                 source = link_source_handle(sock)
+                source = numbered.get(source, source)
                 if not path or not link_type:
                     counters["socketsMissingBinding"] += 1
                     block(

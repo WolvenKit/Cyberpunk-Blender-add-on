@@ -7,6 +7,7 @@ from mathutils import Matrix
 
 from ....assetio.paths import depot_path
 from ....assetio.values import color_bytes, field_float
+from ....blender.entity.placement import store_resource_frame
 from ....blender.entity.transforms import resolve_handle_data
 from ....blender.light_environment import register_environment_lights
 from ....blender.light_preview import (
@@ -44,6 +45,7 @@ from ....entity.model.component_types import LIGHT_COMPONENT_TYPES
 from ....redSpace.transforms import red_light_local_to_blender_light
 from ...common.light_probe_participation import apply_probe_capture_participation
 from ..policy import MESH_COMPONENT_TYPES, is_component_enabled
+from ..records import record_component
 from ..registry import EntityComponentHandlerRegistry
 
 _LOG = get_logger(__name__)
@@ -189,7 +191,6 @@ def _configure_distribution(
 def _store_light_metadata(light_obj, component):
     component_type = component.get("$type", "entLightComponent")
     light_obj["cp77_type"] = component_type
-    light_obj["componentName"] = component_name(component)
     apply_probe_capture_participation(light_obj, component)
 
     for key in (
@@ -374,7 +375,6 @@ def create_light_channel_mesh(component, shape_lookup):
     obj.hide_render = True
     obj.rotation_mode = "QUATERNION"
     obj["cp77_type"] = "entLightChannelComponent"
-    obj["componentName"] = name
     obj["channels"] = str(component.get("channels", ""))
     obj["cp77_light_channel_volume"] = True
     return obj
@@ -476,7 +476,9 @@ class EntityLightHandler:
         operations = context.operations
         component_enabled = operations.is_component_enabled(component)
         for obj in (light_obj, *proxy_children):
-            obj["cp77_component_enabled"] = component_enabled
+            # A light keeps the enabled state it renders with; its component's record holds the rest.
+            if obj.type == "LIGHT":
+                obj["cp77_component_enabled"] = component_enabled
             if not component_enabled:
                 obj.hide_viewport = True
                 obj.hide_render = True
@@ -505,24 +507,24 @@ class EntityLightHandler:
             if not active_default:
                 obj.data.energy = 0.0
 
-        resolved_matrix, bindname, slotname, binding_type, _ = (
+        resolved_matrix, _bind, _slot, _binding_type, _ = (
             context.transform_resolver.resolve_component_matrix(component)
         )
         representation = str(light_obj.get("cp77_proxy_representation", ""))
+        offset = light_obj.matrix_world.copy()
         if uses_direction_axis(representation):
-            resolved_matrix = resolved_matrix @ _LIGHT_DIRECTION_CORRECTION
-        light_obj.matrix_world = resolved_matrix @ light_obj.matrix_world
-        light_obj["cp77_binding_type"] = binding_type
-        if bindname:
-            light_obj["bindname"] = bindname
-        if slotname:
-            light_obj["slotName"] = slotname
+            offset = _LIGHT_DIRECTION_CORRECTION @ offset
+        light_obj.matrix_world = resolved_matrix @ offset
+        store_resource_frame(light_obj, offset)
         _follow_binding(light_obj, component, context)
         # Last, so a light that fails before leaves its vehicle's flag and its zone as they were.
         if is_vehicle_light:
             context.entity_collection[PREVIEW_AVAILABLE_KEY] = True
         if zone is not None:
             _drive_zone(component, zone, context)
+        record_component(
+            context.entity_collection, component, obj=light_obj, frame=resolved_matrix
+        )
         return light_obj
 
 
@@ -540,32 +542,26 @@ class EntityLightChannelHandler:
         )
         lcgroup.objects.link(mesh_obj)
 
-        resolved_matrix, bindname, slotname, binding_type, _ = (
+        resolved_matrix, _bind, _slot, _binding_type, _ = (
             context.transform_resolver.resolve_component_matrix(component)
         )
         component_scale = context.operations.visual_scale_matrix(component)
         if component_scale is not None:
             resolved_matrix = resolved_matrix @ component_scale
-        mesh_obj["cp77_binding_type"] = binding_type
-        if bindname:
-            mesh_obj["bindname"] = bindname
-            lcgroup["bindname"] = bindname
-        if slotname:
-            mesh_obj["slotName"] = slotname
 
         operations = context.operations
         component_enabled = operations.is_component_enabled(component)
-        mesh_obj["cp77_component_enabled"] = component_enabled
         mesh_obj.matrix_world = resolved_matrix @ mesh_obj.matrix_world
         if not component_enabled:
             mesh_obj.hide_viewport = True
             mesh_obj.hide_render = True
         _follow_binding(mesh_obj, component, context)
 
-        lcgroup["componentName"] = lcgroupname
         lcgroup["cp77_node_type"] = "entLightChannelComponent"
-        lcgroup["cp77_binding_type"] = binding_type
         context.entity_collection.children.link(lcgroup)
+        record_component(
+            context.entity_collection, component, obj=mesh_obj, frame=resolved_matrix
+        )
         return mesh_obj
 
 

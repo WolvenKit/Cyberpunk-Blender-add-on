@@ -253,6 +253,12 @@ def _resolve_layer_override(
     return name, True
 
 
+def _set_path(json_layer, key, path) -> None:
+    """Point json_layer's key at path, keeping the entry's flags, whatever form it held before"""
+    flags = (json_layer.get(key) or {}).get("Flags", "Default")
+    json_layer[key] = resource_path_entry(path, flags)
+
+
 def _read_setup(setup_path, project_path, depot_path):
     mlsetup = copy.deepcopy(
         load_rooted_json(str(setup_path) + ".json", project_path, depot_path)
@@ -341,9 +347,9 @@ def _resolve_layers(json_layers, linked, project_path, depot_path, write_mltempl
 
         json_layer.update(values)
         if microblend:
-            json_layer["microblend"]["DepotPath"]["$value"] = make_rel(microblend)
+            _set_path(json_layer, "microblend", make_rel(microblend))
         state["layers"].append(json_layer)
-        json_layer["material"]["DepotPath"]["$value"] = state["output"]
+        _set_path(json_layer, "material", state["output"])
 
         for table_key, json_key, dimensions in _OVERRIDE_SPECS:
             value = override_values[table_key]
@@ -369,7 +375,7 @@ def _resolve_layers(json_layers, linked, project_path, depot_path, write_mltempl
             if created:
                 state["output"] = str(template_path or "").replace("/", "\\")
                 for layer_json in state["layers"]:
-                    layer_json["material"]["DepotPath"]["$value"] = state["output"]
+                    _set_path(layer_json, "material", state["output"])
     return template_states, unmatched
 
 
@@ -418,7 +424,7 @@ def cp77_mlsetup_export(context, mlsetuppath, write_mltemplate):
     # A created material has no setup of its own until this exports one; it starts from the game's default.
     setup_path = setup_path or MULTILAYER_DEFAULT_SETUP
     project_path = active_material.get("cp77_project_path")
-    depot_path = active_material.get("DepotPath")
+    depot_path = active_material.get("depotPath")
     try:
         mlsetup, json_layers = _read_setup(setup_path, project_path, depot_path)
     except (FileNotFoundError, KeyError, TypeError, ValueError) as error:

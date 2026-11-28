@@ -81,6 +81,7 @@ _EXPORT_CHECKS = (
     "check_missing_uv",
     "check_degenerate_faces",
     "check_degenerate_uvs",
+    "check_garment_support",
 )
 _SKINNED_CHECKS = frozenset({"check_unweighted_vertices", "check_unused_bones"})
 
@@ -118,7 +119,7 @@ class ExportValidationProperties:
     check_unused_bones: BoolProperty(
         name="Orphan Bones",
         default=DEFAULT_CHECKS["check_unused_bones"],
-        description="Find armature bones no mesh carries weight on; Try Fix leaves them out",
+        description="Find armature bones no mesh carries weight on and say so; the export leaves them out",
     )
     check_unused_vertex_groups: BoolProperty(
         name="Unused Vertex Groups",
@@ -133,12 +134,17 @@ class ExportValidationProperties:
     check_degenerate_faces: BoolProperty(
         name="Degenerate Faces",
         default=DEFAULT_CHECKS["check_degenerate_faces"],
-        description="Find faces without area; Try Fix dissolves them",
+        description="Find faces without area and say so; they export as they are",
     )
     check_degenerate_uvs: BoolProperty(
         name="UV-Degenerate Faces",
         default=DEFAULT_CHECKS["check_degenerate_uvs"],
-        description="Find faces without UV area; Try Fix dissolves them",
+        description="Find faces without UV area and say so; they export as they are",
+    )
+    check_garment_support: BoolProperty(
+        name="Partial GarmentSupport",
+        default=DEFAULT_CHECKS["check_garment_support"],
+        description="Find meshes where only some submeshes have GarmentSupport, which WolvenKit drops for the whole mesh, and say so",
     )
 
 
@@ -238,11 +244,6 @@ class CP77CollectionExport(ExportValidationProperties, Operator, ExportHelper):
         items=ROOT_MOTION_EXPORT_ITEMS,
         default="CLIP",
     )
-    export_tracks: BoolProperty(  # pyright: ignore[reportInvalidTypeForm]
-        name="Synchronize Float Tracks",
-        default=True,
-        description="Update imported trackKeys from live Float F-Curves; disable to preserve the source payload unchanged",
-    )
 
     def draw(self, context):
         layout = self.layout
@@ -253,8 +254,6 @@ class CP77CollectionExport(ExportValidationProperties, Operator, ExportHelper):
         row = box.row(align=True)
         row.prop(self, "export_poses")
         if self.export_poses:
-            row = box.row(align=True)
-            row.prop(self, "export_tracks")
             box.prop(self, "root_motion")
             return
 
@@ -284,7 +283,6 @@ class CP77CollectionExport(ExportValidationProperties, Operator, ExportHelper):
             try_fix=self.try_fix,
             apply_transform=self.apply_transform,
             apply_modifiers=self.apply_modifiers,
-            export_tracks=bool(self.export_tracks),
             root_motion=self.root_motion,
             only_visible=self.only_visible,
             mesh_validation_options=_mesh_validation_options(self),
@@ -428,11 +426,6 @@ class CP77GLBExport(ExportValidationProperties, Operator, ExportHelper):
         name="Root Motion",
         items=ROOT_MOTION_EXPORT_ITEMS,
         default="CLIP",
-    )
-    export_tracks: BoolProperty(
-        name="Synchronize Float Tracks",
-        default=True,
-        description="Update imported trackKeys from live Float F-Curves; disable to preserve the source payload unchanged",
     )
     rig_items: CollectionProperty(type=CP77RigExportItem)
     rig_index: IntProperty(
@@ -592,7 +585,6 @@ class CP77GLBExport(ExportValidationProperties, Operator, ExportHelper):
             row.prop(self, "apply_modifiers")
         else:
             direct = box.box()
-            direct.prop(self, "export_tracks")
             direct.prop(self, "root_motion")
             if self._requires_source_rig_selection():
                 direct.label(text="Source Rig", icon="ARMATURE_DATA")
@@ -668,7 +660,6 @@ class CP77GLBExport(ExportValidationProperties, Operator, ExportHelper):
                 try_fix=self.try_fix,
                 apply_transform=self.apply_transform,
                 apply_modifiers=self.apply_modifiers,
-                export_tracks=bool(self.export_tracks),
                 root_motion=self.root_motion,
                 selected_action_names=selected_action_names,
                 source_rig_path=self._selected_rig_path() if self.export_poses else "",

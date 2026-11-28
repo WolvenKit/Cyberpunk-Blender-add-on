@@ -160,7 +160,7 @@ def link_source_handle(input_socket: bpy.types.NodeSocket) -> str:
         if handle:
             return handle
         break
-    return str(get_attr(input_socket, "red_source_handle", "") or "")
+    return ""
 
 
 def encode_link_wrapper(input_socket: bpy.types.NodeSocket) -> dict[str, Any]:

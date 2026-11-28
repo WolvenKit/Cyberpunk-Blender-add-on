@@ -13,6 +13,7 @@ from ...blender.outliner import (
     name_submeshes,
     outliner_object_order,
     renamed_submeshes_note,
+    restore_submesh_names,
 )
 from ...blender.selection import select_objects, set_active_collection
 from ...core.log import get_logger
@@ -42,7 +43,6 @@ def export_cyberpunk_collections_glb(
     is_skinned=True,
     try_fix=False,
     apply_transform=True,
-    export_tracks=False,
     apply_modifiers=True,
     only_visible=False,
     mesh_validation_options=None,
@@ -169,7 +169,6 @@ def export_cyberpunk_collections_glb(
                             is_skinned=is_skinned,
                             try_fix=try_fix,
                             apply_transform=apply_transform,
-                            export_tracks=export_tracks,
                             root_motion=root_motion,
                             apply_modifiers=apply_modifiers,
                             called_from_loop=True,
@@ -212,7 +211,6 @@ def export_cyberpunk_glb(context, filepath, options):
     is_skinned = options.is_skinned
     try_fix = options.try_fix
     apply_transform = options.apply_transform
-    export_tracks = options.export_tracks
     apply_modifiers = options.apply_modifiers
     called_from_loop = options.called_from_loop
     selected_action_names = options.selected_action_names
@@ -236,7 +234,6 @@ def export_cyberpunk_glb(context, filepath, options):
             return export_anims(
                 filepath,
                 armatures,
-                export_tracks=bool(export_tracks),
                 root_motion=root_motion,
                 selected_action_names=selected_action_names,
                 source_rig_path=source_rig_path,
@@ -275,7 +272,6 @@ def export_anims(
     filepath,
     armatures,
     *,
-    export_tracks=True,
     active_action_only=False,
     selected_action_names=None,
     root_motion="CLIP",
@@ -286,7 +282,6 @@ def export_anims(
     summary = export_animation(
         filepath,
         armatures,
-        export_tracks=bool(export_tracks),
         active_action_only=active_action_only,
         selected_action_names=selected_action_names,
         root_motion=root_motion,
@@ -305,19 +300,39 @@ def export_anims(
             "GLB validation passed: skin extras, animation extras, "
             "samplers, accessors and embedded BIN payload validated successfully."
         )
-    warnings = ()
+    warnings = []
     if not summary.get("source_rest_snapshot"):
-        warnings = (
+        warnings.append(
             "Source animation rest metadata unavailable; the selected MetaRig rest was used as the GLB source "
-            "skeleton. Re-import an animation with the synchronized direct importer for exact source-rest retention.",
+            "skeleton. Re-import an animation with the synchronized direct importer for exact source-rest retention."
         )
-    tracks = (
-        "with synchronized float tracks"
-        if export_tracks
-        else "keeping the imported float-track payloads"
-    )
+    mismatches = summary.get("frame_range_mismatches") or ()
+    cut = [name for name, kind in mismatches if kind == "cut"]
+    held = [name for name, kind in mismatches if kind == "held"]
+    if cut:
+        warnings.append(
+            f"{len(cut)} clip(s) have keys past their Manual Frame Range, which the export leaves out: "
+            f"{', '.join(cut[:5])}"
+        )
+    if held:
+        warnings.append(
+            f"{len(held)} clip(s) run past their last key to the end of their Manual Frame Range: "
+            f"{', '.join(held[:5])}"
+        )
+    hidden = summary.get("hidden_root") or ()
+    if hidden:
+        warnings.append(
+            f"{len(hidden)} clip(s) move Root without root motion, which the game doesn't show: "
+            f"{', '.join(hidden[:5])}. Use Bake Into Pose or Export Root Motion."
+        )
+    cleared = summary.get("cleared_events") or ()
+    if cleared:
+        warnings.append(
+            f"{len(cleared)} clip(s) had events and now have none; WolvenKit keeps a clip's events when the GLB "
+            f"lists none, so remove them in WolvenKit too: {', '.join(cleared[:5])}"
+        )
     return OperationResult.finished(
-        f"Exported {summary['animation_count']} animations to {os.path.basename(summary['filepath'])}, {tracks}.",
+        f"Exported {summary['animation_count']} animations to {os.path.basename(summary['filepath'])}.",
         warnings=warnings,
     )
 
@@ -337,8 +352,37 @@ def export_meshes(
     validation_options = mesh_validation_options or MeshValidationOptions(
         try_fix=try_fix
     )
-    # Try Fix gives the meshes in Blender the names the export gives their GLB meshes.
+    # Try Fix gives the meshes in Blender the names the export gives their GLB meshes, unless the export fails.
     renamed = name_submeshes(bpy.context, meshes) if validation_options.try_fix else ()
+    exported = False
+    try:
+        result = _export_prepared_meshes(
+            filepath,
+            is_skinned,
+            red_garment_col,
+            apply_transform,
+            apply_modifiers,
+            meshes,
+            validation_options,
+            renamed,
+        )
+        exported = True
+        return result
+    finally:
+        if not exported:
+            restore_submesh_names(renamed)
+
+
+def _export_prepared_meshes(
+    filepath,
+    is_skinned,
+    red_garment_col,
+    apply_transform,
+    apply_modifiers,
+    meshes,
+    validation_options,
+    renamed,
+):
     with _prepared_meshes(meshes, is_skinned, validation_options) as validation_result:
         summary = export_mesh_glb_direct(
             filepath,
@@ -365,6 +409,7 @@ def export_meshes(
 
         fix_summary = format_fix_summary(validation_result)
         warnings = (fix_summary,) if fix_summary else ()
+        warnings += tuple(issue.message for issue in validation_result.advisories)
         if renamed:
             warnings += (renamed_submeshes_note(renamed, "export order"),)
         return OperationResult.finished(
@@ -386,7 +431,11 @@ def _prepared_meshes(meshes, is_skinned, validation_options):
         yield validation_result
     except DirectMeshExportError as error:
         message = str(error)
-        for original, temporary in validation_result.mesh_replacements.items():
+        stand_ins = {
+            **validation_result.mesh_replacements,
+            **validation_result.armature_replacements,
+        }
+        for original, temporary in stand_ins.items():
             message = message.replace(temporary.name, original.name)
         if message == str(error):
             raise
@@ -398,9 +447,17 @@ def _prepared_meshes(meshes, is_skinned, validation_options):
 
 
 def build_mesh_glb_payload(
-    meshes, *, is_skinned, garment, apply_transform=True, apply_modifiers=True
+    meshes,
+    *,
+    is_skinned,
+    apply_transform=True,
+    apply_modifiers=True,
+    origin=None,
+    bind_space=None,
+    collection=None,
 ):
-    """The GLB bytes export_meshes writes for meshes with default validation, and its summary"""
+    """The GLB bytes export_meshes writes for meshes with default validation, and its summary, placed relative to origin and with binds in bind_space where given"""
+    # collection: the meshes' mesh collection, which keeps their bind corrections.
     with _prepared_meshes(
         meshes, is_skinned, MeshValidationOptions(try_fix=False)
     ) as validation_result:
@@ -409,5 +466,7 @@ def build_mesh_glb_payload(
             is_skinned=is_skinned,
             apply_modifiers=apply_modifiers,
             bake_transforms=apply_transform,
-            ensure_garment_attributes=bool(garment),
+            origin=origin,
+            bind_space=bind_space,
+            collection=collection,
         )

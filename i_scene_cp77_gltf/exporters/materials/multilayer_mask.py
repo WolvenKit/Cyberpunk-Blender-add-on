@@ -3,9 +3,16 @@ import os
 import tempfile
 
 from ...assetio.atomic import atomic_replace_staged
+from ...assetio.png_chunks import mark_png_linear
 from ...blender.operator_results import OperationResult
 from ...core.log import debug_exception, get_logger
-from ...materials.blender.multilayer import layer_nodes, linked_source, multilayer_root
+from ...materials.blender.images import image_is_placeholder
+from ...materials.blender.multilayer import (
+    layer_mask_image,
+    layer_nodes,
+    mask_set_sizes,
+    multilayer_root,
+)
 from .project_paths import replace_depot_suffix, source_raw_relative
 
 _LOG = get_logger(__name__)
@@ -18,20 +25,18 @@ def _resource_stem(resource_path, suffix):
     return ntpath.splitext(name)[0]
 
 
-def _mask_image(layer):
-    inputs = getattr(layer, "inputs", None)
-    mask_socket = inputs.get("Mask") if inputs is not None else None
-    source = linked_source(mask_socket)
-    visited = set()
-    while source is not None and id(source) not in visited:
-        visited.add(id(source))
-        if getattr(source, "type", None) == "TEX_IMAGE":
-            return getattr(source, "image", None)
-        if getattr(source, "type", None) != "REROUTE":
-            return None
-        reroute_inputs = getattr(source, "inputs", None)
-        source = linked_source(reroute_inputs[0] if reroute_inputs else None)
-    return None
+def _resampling_warning(sizes):
+    """The warning for layers whose mask WolvenKit resamples to one of the set's two sizes"""
+    kept = mask_set_sizes(sizes.values())
+    resampled = [
+        f"Layer {number} ({width}×{height})"
+        for number, (width, height) in sizes.items()
+        if (width, height) not in kept
+    ]
+    if not resampled:
+        return ""
+    stored = " and ".join(f"{width}×{height}" for width, height in kept)
+    return f"WolvenKit stores this mask set at {stored} only, so it resamples {', '.join(resampled)}."
 
 
 def _save_image_staged(image, directory, final_path, export_format, extension):
@@ -57,6 +62,8 @@ def _save_image_staged(image, directory, final_path, export_format, extension):
         if os.path.exists(temporary_path):
             os.unlink(temporary_path)
         raise OSError(f"Blender did not write mask image {image.name}")
+    if export_format == "PNG":
+        mark_png_linear(temporary_path)
     return temporary_path
 
 
@@ -120,6 +127,7 @@ def cp77_mlmask_export(context, filepath, export_format):
 
     staged_paths = {}
     mask_list = []
+    sizes = {}
     try:
         for layer_index in range(1, layer_count):
             layer_number = layer_index + 1
@@ -128,11 +136,16 @@ def cp77_mlmask_export(context, filepath, export_format):
                 raise ValueError(
                     f"Layer {layer_number} is disconnected; mask-set layer ordering must be contiguous"
                 )
-            image = _mask_image(layer)
+            image = layer_mask_image(layer)
             if image is None:
                 raise ValueError(
                     f"Layer {layer_number} Mask must be connected directly to an Image Texture (reroutes are supported)"
                 )
+            if image_is_placeholder(image):
+                raise ValueError(
+                    f"Layer {layer_number} Mask {image.name} never loaded from {image.filepath}; load it before exporting"
+                )
+            sizes[layer_number] = tuple(image.size)
 
             mask_index = layer_index
             filename = f"{mask_stem}_{mask_index}.{extension}"
@@ -179,18 +192,23 @@ def cp77_mlmask_export(context, filepath, export_format):
         len(mask_list),
     )
     message = f"Exported MLMASK from {active_material.name} on {active_object.name} ({len(mask_list)} masks)"
+    warnings = [warning for warning in (_resampling_warning(sizes),) if warning]
     relative = source_raw_relative(filepath)
     if not relative:
         return OperationResult.finished(
             message + ".",
             warnings=(
-                "The file is outside a WolvenKit project's source/raw folder; the material's MultilayerMask "
-                "path was not updated.",
+                *warnings,
+                (
+                    "The file is outside a WolvenKit project's source/raw folder; the material's MultilayerMask "
+                    "path was not updated."
+                ),
             ),
         )
     active_material["MultilayerMask"] = replace_depot_suffix(
         relative, ".masklist", ".mlmask"
     )
     return OperationResult.finished(
-        f"{message}. The material's MultilayerMask now points to {active_material['MultilayerMask']}."
+        f"{message}. The material's MultilayerMask now points to {active_material['MultilayerMask']}.",
+        warnings=warnings,
     )

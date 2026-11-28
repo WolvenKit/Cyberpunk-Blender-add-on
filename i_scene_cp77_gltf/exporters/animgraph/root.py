@@ -10,6 +10,7 @@ from ...animation.domain.animgraph.topology import (
 from ...animation.model.animgraph.constants import ANIM_NODE_PREFIX, ANIMGRAPH_TREE_ID
 from ...animation.model.animgraph.indices import cname
 from ...animation.model.animgraph.schema.defaults import (
+    schema_default_data_for_type,
     schema_resource_path,
     unresolved_default_collector,
 )
@@ -22,10 +23,16 @@ from ...assetio.headers import (
 from ...assetio.paths import archive_file_name_for
 from ...blender.animgraph.access import get_attr, get_idprop
 from ...blender.animgraph.rig_binding import binding_tree
+from ...blender.animgraph.sm_model import new_handle_id
 from ...core.log import get_logger
 from .dangle_patch import validate_payload, write_json
 from .handles import finalize_new_handles
-from .nodes import encode_tree_runtime_entries, json_idprop, take_unlisted_entries
+from .nodes import (
+    encode_tree_runtime_entries,
+    feeds_a_link,
+    json_idprop,
+    take_unlisted_entries,
+)
 from .paths import indexed_socket_links
 from .references import normalize_inline_first_references
 from .tree_state import root_tree
@@ -55,19 +62,43 @@ def encode_anim_features(tree: bpy.types.NodeTree) -> list[dict[str, Any]]:
     return [_feature_entry(feature) for feature in features]
 
 
-def _require_source_metadata(root: bpy.types.NodeTree, key: str) -> Any:
-    """Return required import metadata or fail before export"""
+_SOURCE_ROOT_KEYS = (
+    "red_root_output_json",
+    "red_root_nodes_order_json",
+    "red_rootchunk_scalars_json",
+    "red_root_data_fields_json",
+)
+
+
+def _authored_in_blender(root: bpy.types.NodeTree) -> bool:
+    """A graph made in Blender carries none of the metadata an import stores"""
+    return not any(name in root for name in _SOURCE_ROOT_KEYS)
+
+
+def _source_metadata(root: bpy.types.NodeTree, key: str, authored_default: Any) -> Any:
+    """Import metadata, its default for a graph made in Blender, or a failure before export"""
     try:
         if key in root:
-            return root[key]
+            return json_idprop(root, key, None)
+        if _authored_in_blender(root):
+            return clone_json(authored_default)
     except (AttributeError, ReferenceError, TypeError) as error:
         _LOG.debug("Source metadata %s unreadable: %s", key, error)
     raise ValueError(f"missing required source metadata: {key}; reimport the animgraph")
 
 
+def _authored_root_fields() -> dict[str, Any]:
+    fields = schema_default_data_for_type(f"{ANIM_NODE_PREFIX}Root")
+    for key in ("$type", "nodes", "outputNode"):
+        fields.pop(key, None)
+    fields.setdefault("debugName", cname("None"))
+    return fields
+
+
 def _source_root_output_spec(root: bpy.types.NodeTree) -> dict[str, Any]:
-    _require_source_metadata(root, "red_root_output_json")
-    spec = json_idprop(root, "red_root_output_json", None)
+    spec = _source_metadata(
+        root, "red_root_output_json", {"present": False, "link_type": "animPoseLink"}
+    )
     if not isinstance(spec, dict):
         raise ValueError("invalid required source metadata: red_root_output_json")
     return spec
@@ -106,8 +137,7 @@ def _source_ordered_root_entries(
         by_handle[handle] = entry
         encoded_order.append(handle)
 
-    _require_source_metadata(root, "red_root_nodes_order_json")
-    specs_raw = json_idprop(root, "red_root_nodes_order_json", None)
+    specs_raw = _source_metadata(root, "red_root_nodes_order_json", [])
     if not isinstance(specs_raw, list):
         raise ValueError("invalid required source metadata: red_root_nodes_order_json")
     specs = specs_raw
@@ -164,6 +194,12 @@ def _source_ordered_root_entries(
         if isinstance(refs_raw, list):
             source_known_handles.update(str(value) for value in refs_raw if value)
         source_known_handles.add(_root_handle(root))
+        # A node the source reached through links is written where a link reaches it; unlinked, it stays listed.
+        source_known_handles -= {
+            str(getattr(node, "red_handle_id", "") or "")
+            for node in root.nodes
+            if not feeds_a_link(node)
+        }
 
     appended: list[str] = []
     for handle in encoded_order:
@@ -193,21 +229,15 @@ def _source_ordered_root_entries(
     return out, meta
 
 
-def _default_root_chunk_scalars(
-    entries: list[dict[str, Any]], root: bpy.types.NodeTree
-) -> dict[str, Any]:
-    has_mixer_slot = any(
-        isinstance(entry.get("Data"), dict)
-        and entry["Data"].get("$type") == f"{ANIM_NODE_PREFIX}MixerSlot"
-        for entry in entries
-    )
+def _default_root_chunk_scalars(root: bpy.types.NodeTree) -> dict[str, Any]:
     data = {
         "$type": "animAnimGraph",
         "additionalAnimDatabases": [],
         "animFeatures": [],
         "cookingPlatform": "PLATFORM_None",
         "hackAlwaysSample": 0,
-        "hasMixerSlot": int(has_mixer_slot),
+        # Game files carry 0 here, whatever MixerSlot nodes the graph holds.
+        "hasMixerSlot": 0,
         "isPaused": 0,
         "jsonFilesDirectory": "",
         "nodesToInit": [],
@@ -219,8 +249,7 @@ def _default_root_chunk_scalars(
         "useAnimStaticCommands": 0,
         "useLunaticMode": 0,
     }
-    _require_source_metadata(root, "red_rootchunk_scalars_json")
-    scalars = json_idprop(root, "red_rootchunk_scalars_json", None)
+    scalars = _source_metadata(root, "red_rootchunk_scalars_json", {})
     if not isinstance(scalars, dict):
         raise ValueError("invalid required source metadata: red_rootchunk_scalars_json")
     for key, value in scalars.items():
@@ -247,12 +276,16 @@ def encode_root_node(
     root: bpy.types.NodeTree, entries: list[dict[str, Any]]
 ) -> dict[str, Any]:
     root_handle = _root_handle(root)
-    _require_source_metadata(root, "red_root_data_fields_json")
-    root_fields = json_idprop(root, "red_root_data_fields_json", None)
+    root_fields = _source_metadata(
+        root, "red_root_data_fields_json", _authored_root_fields()
+    )
     if not isinstance(root_fields, dict):
         raise ValueError("invalid required source metadata: red_root_data_fields_json")
-    root_data = dict(root_fields)
-    root_data["$type"] = f"{ANIM_NODE_PREFIX}Root"
+    # WolvenKit reads a handle's Data by its $type, so it leads.
+    root_data = {"$type": f"{ANIM_NODE_PREFIX}Root"}
+    root_data.update(
+        (key, value) for key, value in root_fields.items() if key != "$type"
+    )
     ordered_entries, _ = _source_ordered_root_entries(root, entries)
     root_data["nodes"] = ordered_entries
     root_data["outputNode"] = _root_output_link(root)
@@ -287,7 +320,7 @@ def encode_rootchunk_payload(tree: bpy.types.NodeTree) -> dict[str, Any]:
     )
     root_entry = ref_style.get("root") or root_entry
 
-    root_chunk = _default_root_chunk_scalars(entries, root)
+    root_chunk = _default_root_chunk_scalars(root)
     root_chunk["animFeatures"] = encode_anim_features(root)
     if "red_nodes_to_init_count" in root and not int(
         get_idprop(root, "red_nodes_to_init_count", 0) or 0
@@ -301,10 +334,15 @@ def encode_rootchunk_payload(tree: bpy.types.NodeTree) -> dict[str, Any]:
             "HandleRefId": str(root_entry.get("HandleId", "") or _root_handle(root))
         }
     root_chunk["variables"] = encode_root_variables(root)
+    if _authored_in_blender(root) and "HandleId" not in root_chunk["variables"]:
+        root_chunk["variables"]["HandleId"] = new_handle_id()
     return root_chunk
 
 
-def encode_wolvenkit_json(tree: bpy.types.NodeTree) -> dict[str, Any]:
+def encode_wolvenkit_json(
+    tree: bpy.types.NodeTree, *, handle_map: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """The WolvenKit JSON of the graph, filling handle_map with each editor handle's number in the file"""
     root = root_tree(tree) or tree
     with unresolved_default_collector() as unresolved:
         root_chunk = encode_rootchunk_payload(root)
@@ -314,7 +352,9 @@ def encode_wolvenkit_json(tree: bpy.types.NodeTree) -> dict[str, Any]:
             len(unresolved),
             "; ".join(unresolved[:3]),
         )
-    finalize_new_handles(root_chunk)
+    numbered = finalize_new_handles(root_chunk)
+    if handle_map is not None:
+        handle_map.update(numbered)
     archive_name = str(getattr(root, "name", "") or "animgraph")
     if not archive_name.endswith(".animgraph") and not archive_name.endswith(
         ".animgraph.json"

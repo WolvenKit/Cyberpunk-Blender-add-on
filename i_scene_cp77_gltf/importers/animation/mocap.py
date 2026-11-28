@@ -18,7 +18,7 @@ from ...animation.domain.rig.metadata import (
 )
 from ...animation.domain.rig.model_space import rig_model_matrices
 from ...animation.model.clip.metadata import (
-    ACTION_DEFAULTS,
+    ANIMATION_EXTRAS_DEFAULTS,
     FPS,
     SOURCE_REST_SNAPSHOT_KEY,
 )
@@ -224,7 +224,7 @@ def _clip_glb(name, armature, target, result, skin) -> bytes:
         builder,
     )
     samplers, channels = animation_channels(payloads, builder)
-    extras = copy.deepcopy(ACTION_DEFAULTS)
+    extras = copy.deepcopy(ANIMATION_EXTRAS_DEFAULTS)
     extras["rootMotionType"] = "None"
     animation = {
         "name": name,

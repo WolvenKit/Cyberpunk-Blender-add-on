@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import bpy
-
 from ...blender.identity import authored_material_name
 from ...blender.mesh_appearances import (
-    appearance_index,
+    MESH_APPEARANCE_KEY,
     record_slot_material,
     store_original_materials,
 )
@@ -32,8 +30,8 @@ def _appearance_plans(appearances, json_apps):
 def create_mesh_appearance_variants(result, appearances, json_apps):
     """Warnings from showing the first requested appearance on the imported objects and recording each one"""
     plans = _appearance_plans(appearances, json_apps)
-    scene = bpy.context.scene
     warnings = []
+    collection = result.get("collection")
     for position, (obj, submesh) in enumerate(
         zip(result["objects"], result["mesh_data"].submeshes)
     ):
@@ -62,10 +60,9 @@ def create_mesh_appearance_variants(result, appearances, json_apps):
         chosen = [table.get(name) for name in names]
         mesh.materials.clear()
         mesh.materials.append(chosen[0])
-        store_original_materials(obj)
-        if len(plans) < 2:
-            continue
-        for (label, _materials), material in zip(plans, chosen):
-            if material is not None:
-                record_slot_material(mesh, 0, material, appearance_index(scene, label))
+        for (label, _materials), name, material in zip(plans, names, chosen):
+            record_slot_material(mesh, 0, label, name, material)
+    if collection is not None:
+        collection[MESH_APPEARANCE_KEY] = plans[0][0]
+        store_original_materials(collection)
     return warnings

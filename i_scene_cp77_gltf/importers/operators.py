@@ -28,6 +28,7 @@ from ..assetio.index import IndexPolicy
 from ..assetio.paths import absolute_local_path_key, material_sidecar_path
 from ..blender.gpu_backend import opengl_shader_warning
 from ..blender.import_hooks import after_import, before_import
+from ..blender.mesh_appearances import set_material_builder
 from ..blender.operator_results import finish_operator
 from ..blender.rig_metadata import (
     default_rig_part,
@@ -58,6 +59,7 @@ from .character.npz import (
 )
 from .common import appearance_list, dialog_model
 from .common.dialog_model import balanced_rows, category_property
+from .common.mesh_assets import build_appearance_material
 from .entity import dialog as entity_dialog
 from .entity.dialog_cache import clear_entity_appearance_cache, load_entity_for_dialog
 from .entity.execution import import_entity
@@ -972,7 +974,11 @@ class CP77Import(Operator, ImportHelper):
     )
     hide_armatures: BoolProperty(name="Hide Mesh Armatures", default=True)
     import_garmentsupport: BoolProperty(name="Import Garment Support", default=True)
-    import_tracks: BoolProperty(name="Import Float Tracks", default=True)
+    keep_clip_length: BoolProperty(
+        name="Keep Clip Length",
+        default=True,
+        description="Where a clip's keys stop short of the length its file carries, keep that length as the action's Manual Frame Range",
+    )
     refresh_asset_index: BoolProperty(
         name="Refresh Asset Index",
         default=False,
@@ -1111,7 +1117,7 @@ class CP77Import(Operator, ImportHelper):
         box = layout.box()
         box.label(text="Animations")
         box.prop(self, "animation_target")
-        box.prop(self, "import_tracks")
+        box.prop(self, "keep_clip_length")
 
     @import_operation
     def execute(self, context):
@@ -1175,7 +1181,7 @@ class CP77Import(Operator, ImportHelper):
             image_format=self.image_format,
             hide_armatures=self.hide_armatures,
             import_garmentsupport=self.import_garmentsupport,
-            import_tracks=self.import_tracks,
+            keep_clip_length=self.keep_clip_length,
             refresh_asset_index=self.refresh_asset_index,
         )
         return finish_operator(
@@ -1241,6 +1247,10 @@ def register_importers():
         return
     try:
         _LEDGER.register_classes(registration_classes)
+        set_material_builder(build_appearance_material)
+        _LEDGER.add_cleanup(
+            "mesh appearance material builder", lambda: set_material_builder(None)
+        )
         _LEDGER.add_property(
             bpy.types.Scene,
             "cp77_character_shape",

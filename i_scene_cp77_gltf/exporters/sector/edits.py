@@ -14,7 +14,7 @@ from ...assetio.archive_xl import (
 from ...assetio.paths import strip_json_suffix
 from ...assetio.streaming_sector import destructible_transforms, transform_range
 from ...assetio.values import coerce_int, json_array, json_object
-from ...bartmoss.matrix import placements_near
+from ...bartmoss.matrix import agreed_placement
 from ...blender.light_channels import stored_light_channel_records
 from ...blender.matrix import instance_matrix
 from ...entity.domain.lights import light_settings_changed, static_light_settings
@@ -49,12 +49,10 @@ def _apart(entry, node, count, what):
 
 def _joint(matrices, problem):
     """The one matrix matrices agree on, or None while none moved"""
-    if all(matrix is None for matrix in matrices):
-        return None
-    first = matrices[0]
-    if any(matrix is None or not placements_near(matrix, first) for matrix in matrices):
-        raise SectorExportError(problem)
-    return first
+    try:
+        return agreed_placement(matrices)
+    except ValueError:
+        raise SectorExportError(problem) from None
 
 
 def _edited_light(entry, node, roots):

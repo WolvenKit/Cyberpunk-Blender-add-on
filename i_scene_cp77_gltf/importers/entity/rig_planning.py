@@ -64,6 +64,9 @@ def _promote_deformation_control_targets(
         target = component_by_name.get(targets.get(id(component), ""))
         if target is None or id(target) in authority_ids:
             continue
+        # A rig another listed rig feeds keeps its place after that rig.
+        if targets.get(id(target), "") in component_by_name:
+            continue
         authority_ids.add(id(target))
         authorities.append(target)
 
@@ -131,4 +134,9 @@ def order_animated_rig_components(
         result.extend(remaining)
 
     result = _promote_deformation_control_targets(result, targets)
-    return promote_rig_base(result, component_name), tuple(messages)
+    names = {component_name(component) for component in result}
+    return promote_rig_base(
+        result,
+        component_name,
+        fed=lambda component: targets.get(id(component), "") in names,
+    ), tuple(messages)

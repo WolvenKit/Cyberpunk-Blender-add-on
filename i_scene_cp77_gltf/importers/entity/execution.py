@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import random
 import time
@@ -11,9 +10,10 @@ from typing import Any
 
 import bpy
 
-from ...assetio.paths import depot_path, local_path_key, split_source_raw_root
+from ...assetio.paths import depot_path, split_source_raw_root
 from ...assetio.values import cname_value
 from ...blender.collections import remap_copied_object_references
+from ...blender.entity.records import entity_record
 from ...blender.entity.skinning import (
     bind_skinned_objects_to_rig,
     clear_skinning_caches,
@@ -21,7 +21,6 @@ from ...blender.entity.skinning import (
 )
 from ...blender.entity.transforms import (
     EntityTransformResolver,
-    build_slot_lookup,
     build_slot_owner_binding_maps,
     clear_pending_child_of_inverse_requests,
     clear_transform_caches,
@@ -34,14 +33,11 @@ from ...blender.entity.transforms import (
 )
 from ...blender.facial.session import preload, stored_paths
 from ...blender.light_channels import (
+    entity_own_objects,
     rebuild_light_channel_links,
     retire_light_channel_volumes,
 )
 from ...blender.light_near_shadows import unblock_near_geometry
-from ...blender.mesh_appearances import (
-    APPEARANCE_NAME_KEY,
-    record_collection_appearances,
-)
 from ...blender.reflection_probe_registry import mark_registered_reflection_probes_dirty
 from ...blender.transactions import (
     BlenderImportTransaction,
@@ -53,7 +49,13 @@ from ...blender.transactions import (
 )
 from ...core.log import get_logger, log_once, operation
 from ...core.notifications import import_message
-from ...entity.domain.entity_data import component_name
+from ...entity.domain.document import VEHICLE_SLOT_COMPONENTS, slot_lookup
+from ...entity.domain.entity_data import (
+    component_name,
+    ent_appearance_name,
+    ent_template_appearance_name,
+)
+from ...entity.model.records import AppearanceRow, RigPart
 from ...gltf.submesh import submesh_index_for_object
 from ...materials.blender.images import (
     begin_image_failure_capture,
@@ -65,7 +67,6 @@ from ...materials.blender.skin_runtime import bind_skin_materials_for_object
 from ...physics.services.repository import physics_resources_from_mesh_root
 from ..common.cache import acquire_material_cache, release_material_cache
 from ..common.mesh_assets import (
-    clear_submesh_index_cache,
     get_group,
     meshes_from_mesheswapps,
 )
@@ -103,7 +104,12 @@ from .handlers.meshes import (
 )
 from .handlers.widgets import create_widget_component_registry
 from .options import EntityImportRequest
-from .planner import compile_entity_import_plan, normalize_appearance_requests
+from .planner import (
+    appearance_rig_order,
+    compile_entity_import_plan,
+    normalize_appearance_requests,
+    shown_appearance_plan,
+)
 from .policy import (
     APPEARANCE_PROXY_COMPONENT_TYPES,
     NON_VISUAL_MESH_COMPONENT_TYPES,
@@ -114,10 +120,17 @@ from .policy import (
     is_shadow_mesh,
     light_component_skipped,
 )
-from .records import record_imported_appearance
+from .records import (
+    add_member,
+    fingerprint_meshes,
+    record_appearance,
+    record_entity,
+    record_rig,
+    record_rig_parts,
+    record_shown,
+)
 from .registry import EntityComponentHandlerRegistry
 from .resources import entity_index_extensions
-from .rig_planning import is_animated_rig_component
 from .rigs import EntityRigRuntime, EntityRigService, clear_rig_caches
 from .session import EntityImportSession
 from .transform_animator import (
@@ -140,7 +153,6 @@ _ENTITY_COMPONENT_HANDLERS.register(
 
 
 def clear_transient_import_caches():
-    clear_submesh_index_cache()
     clear_transform_caches()
     clear_skinning_caches()
     clear_rig_caches()
@@ -170,6 +182,9 @@ class _EntityRun:
     signature_mesh_cache: dict = field(default_factory=dict)
     embedded_physx_candidates: list = field(default_factory=list)
     appearance_colliders: Any = None
+    entity_collection: Any = None
+    entity_created: bool = False
+    colliders_collected: bool = False
 
     @property
     def warnings(self):
@@ -349,7 +364,7 @@ def _load_entity_run(request, session):
         vehicle_slots=vehicle_slots,
         vehicle_slot_lookup=session.execution_cache.slot_lookup(
             vehicle_slots,
-            build_slot_lookup,
+            slot_lookup,
         ),
         animation_files=(
             resources.files(".anims.glb", request.animation_files)
@@ -393,6 +408,85 @@ def _plan_entity(run, progress):
     run.entity_plan = entity_plan
 
 
+def _appearance_rows(run):
+    """Every entry of the .ent, then every appearance of its .app files that no entry lists"""
+    resources = run.session.resources
+    rows, listed, app_paths = [], {}, {}
+    for entry in run.parsed_ent.appearances:
+        app_depot = depot_path(entry, "appearanceResource", normalize=False)
+        if app_depot and app_depot not in app_paths:
+            app_paths[app_depot] = resources.resolve_export(app_depot, ".app.json") or ""
+        entry_name = ent_template_appearance_name(entry)
+        app_name = ent_appearance_name(entry, entry_name)
+        rows.append(
+            AppearanceRow(entry_name, app_name, app_paths.get(app_depot, ""), app_depot)
+        )
+        listed.setdefault(app_depot, set()).add(app_name)
+    # A sector master has no appearance picker, so its .app files aren't read for the appearances no entry lists.
+    if run.parent_collection is not None and run.parent_collection == run.masters:
+        return rows
+    for app_depot, app_path in app_paths.items():
+        parsed_app = resources.load_app(app_path) if app_path else None
+        for name in getattr(parsed_app, "appearance_names", ()):
+            if name not in listed[app_depot]:
+                rows.append(AppearanceRow("", name, app_path, app_depot))
+    return rows
+
+
+def _entity_collection(run):
+    """The entity collection the import fills: the one an appearance switch imports into, or a new one"""
+    parent = run.parent_collection
+    record = entity_record(parent)
+    if record is not None and record.import_id == run.import_id:
+        run.entity_collection = parent
+        return parent
+    collection = track_created_datablock(
+        "collections", bpy.data.collections.new(run.ent_name)
+    )
+    (parent or run.coll_scene).children.link(collection)
+    record_entity(
+        collection,
+        ent_path=run.entity_source_path,
+        ent_depot=run.session.source_relative_path,
+        import_id=run.import_id,
+        default_appearance=run.parsed_ent.default_entry,
+        rows=_appearance_rows(run),
+    )
+    run.entity_collection = collection
+    run.entity_created = True
+    return collection
+
+
+def _rig_part(run, name, rig_depot, feeds):
+    path = (run.session.resources.resolve_rig(rig_depot) or "") if rig_depot else ""
+    return RigPart(name, path, path, feeds) if path else None
+
+
+def _entity_rig_parts(run):
+    """The .ent's rig parts in merge order, each with the rig its control binding feeds"""
+    parts = (
+        _rig_part(run, plan.component_name, plan.rig_depot_path, plan.control_target)
+        for plan in run.entity_plan.rig.base_components
+    )
+    return tuple(part for part in parts if part is not None)
+
+
+def _appearance_rig_parts(run, appearance_plan):
+    """The appearance's own .app rig parts in merge order after the entity's"""
+    parts = (
+        _rig_part(
+            run,
+            component_name(component),
+            depot_path(component, "rig", normalize=False),
+            feeds,
+        )
+        for component, feeds in appearance_rig_order(
+            run.entity_plan.rig, appearance_plan
+        )
+    )
+    return tuple(part for part in parts if part is not None)
+
+
 def _build_entity_rig(run, progress):
     request, resources = run.request, run.session.resources
     parsed_ent = run.parsed_ent
@@ -422,8 +516,17 @@ def _build_entity_rig(run, progress):
     )
     rig_state = child_import_savepoint()
     try:
-        rig_runtime = rig_service.build(
-            run.entity_plan.rig, existing_rig=request.existing_rig
+        # An appearance imported into an entity whose armature the author deleted gets none back.
+        rig_runtime = (
+            rig_service.build(
+                run.entity_plan.rig,
+                existing_rig=request.existing_rig,
+                collection=run.entity_collection,
+            )
+            if run.entity_created or is_live_armature_object(request.existing_rig)
+            else EntityRigRuntime(
+                ordered_components=tuple(run.entity_plan.rig.ordered_components)
+            )
         )
     except Exception as error:
         if is_live_armature_object(request.existing_rig):
@@ -441,6 +544,10 @@ def _build_entity_rig(run, progress):
         )
     run.rig = run.session.register_rig(rig_runtime.rig)
     run.rig_runtime = rig_runtime
+    if run.entity_created:
+        record_rig_parts(run.entity_collection, _entity_rig_parts(run))
+        if is_live_armature_object(run.rig):
+            record_rig(run.entity_collection, run.rig)
     if request.include_facial_setup and is_live_armature_object(run.rig):
         _preload_facial_setup(
             run,
@@ -553,25 +660,62 @@ def _import_appearances(run, operations, progress):
         "Importing appearance components",
         appearance_units,
     )
-    collections = [
-        _import_appearance(run, operations, index, appearance_plan, appearance_progress)
+    parsed_ent = run.parsed_ent
+    root_ids = parsed_ent.component_ids | parsed_ent.component_data_ids
+    if run.entity_created and appearance_plans:
+        # The .ent's own components are imported once, into the entity collection.
+        _import_components(
+            run,
+            operations,
+            appearance_plans[0],
+            appearance_progress,
+            run.entity_collection,
+            lambda component: id(component) in root_ids,
+        )
+        fingerprint_meshes(
+            (
+                obj
+                for item in entity_record(run.entity_collection).components
+                if item.mesh_collection is not None
+                for obj in item.mesh_collection.all_objects
+            ),
+            run.signature_mesh_cache,
+        )
+    imported = [
+        (
+            _import_appearance(
+                run,
+                operations,
+                index,
+                appearance_plan,
+                appearance_progress,
+                lambda component: id(component) not in root_ids,
+            ),
+            appearance_plan,
+        )
         for index, appearance_plan in enumerate(appearance_plans)
+        # An entity without appearances is all .ent components.
+        if appearance_plan.entity_appearance_index is not None
+        or appearance_plan.app_resource_depot
     ]
     appearance_progress.finish(detail="Appearances complete")
-    if len(collections) > 1:
-        # Like a mesh's appearances, only the default shows until another is displayed from the Appearances tab.
-        default = run.appearance_resolution.default_appearance
+    if not imported:
+        if run.entity_created:
+            run.session.register_collection(run.entity_collection)
+        return
+    if run.entity_created:
+        shown_plan = shown_appearance_plan(
+            tuple(plan for _collection, plan in imported),
+            run.appearance_resolution.default_appearance,
+        )
         shown = next(
-            (
-                collection
-                for collection, plan in zip(collections, appearance_plans)
-                if default in (plan.resolved_name, plan.display_name)
-            ),
-            collections[0],
+            collection for collection, plan in imported if plan is shown_plan
         )
-        record_collection_appearances(
-            bpy.context.scene, run.import_id, collections, shown
-        )
+        record_shown(run.entity_collection, shown)
+        # Only the default appearance shows until another is switched to.
+        for collection, _plan in imported:
+            collection.hide_viewport = collection != shown
+            collection.hide_render = collection != shown
 
 
 def _appearance_collection(run, index, appearance_plan):
@@ -580,49 +724,24 @@ def _appearance_collection(run, index, appearance_plan):
         "collections",
         bpy.data.collections.new(run.ent_name + "_" + display_app_name),
     )
-    (run.parent_collection or run.coll_scene).children.link(ent_coll)
-    ent_coll["depotPath"] = run.session.source_relative_path
-    ent_coll["cp77_entity_imported"] = True
-    ent_coll["cp77_entity_source"] = run.entity_source_path
+    run.entity_collection.children.link(ent_coll)
+    ent_apps = run.parsed_ent.appearances
+    entry_index = appearance_plan.entity_appearance_index
+    record_appearance(
+        ent_coll,
+        entry_name=(
+            cname_value(ent_apps[entry_index].get("name"), "")
+            if entry_index is not None and 0 <= entry_index < len(ent_apps)
+            else ""
+        ),
+        app_name=appearance_plan.resolved_name,
+        app_path=appearance_plan.app_resource_path,
+        app_depot=appearance_plan.app_resource_depot,
+    )
+    record_rig_parts(ent_coll, _appearance_rig_parts(run, appearance_plan))
+    add_member(run.entity_collection, ent_coll)
     run.session.register_collection(ent_coll)
-    ent_coll["appearanceName"] = appearance_plan.resolved_name
-    ent_coll["cp77_requested_appearance_name"] = appearance_plan.requested_name
-    ent_coll[APPEARANCE_NAME_KEY] = display_app_name
-    if is_live_armature_object(run.rig):
-        _record_rig_source_order(run, index, appearance_plan, ent_coll)
     return ent_coll
-
-
-def _record_rig_source_order(run, index, appearance_plan, ent_coll):
-    rig_runtime = run.rig_runtime
-    base_source_order = tuple(rig_runtime.base_source_rig_paths)
-    overlay_source_order = []
-    seen_overlay_paths = set()
-    for rig_component in appearance_plan.appearance_components:
-        if not is_animated_rig_component(rig_component):
-            continue
-        rig_depot = depot_path(rig_component, "rig", normalize=False)
-        rig_path = run.session.resources.resolve_rig(rig_depot) or ""
-        rig_key = local_path_key(rig_path) if rig_path else ""
-        if not rig_path or rig_key in seen_overlay_paths:
-            continue
-        seen_overlay_paths.add(rig_key)
-        overlay_source_order.append(rig_path)
-    source_order = tuple(dict.fromkeys((*base_source_order, *overlay_source_order)))
-    if source_order:
-        ent_coll["cp77_rig_source_order"] = json.dumps(
-            list(source_order), separators=(",", ":")
-        )
-    ent_coll["cp77_rig_base_source_order"] = json.dumps(
-        list(base_source_order), separators=(",", ":")
-    )
-    ent_coll["cp77_rig_overlay_source_order"] = json.dumps(
-        list(overlay_source_order), separators=(",", ":")
-    )
-    if index == 0 and rig_runtime.ordered_rig_paths:
-        ent_coll["cp77_rig_merge_order"] = json.dumps(
-            list(rig_runtime.ordered_rig_paths), separators=(",", ":")
-        )
 
 
 def _appearance_lookups(run, appearance_plan, chunks):
@@ -709,7 +828,7 @@ def _appearance_handle_lookups(run, components, lookups):
 def _update_vehicle_slots(run, components):
     for c in components.index.slot_components:
         if (
-            component_name(c) in ("vehicle_slots", "slot", "slots")
+            component_name(c) in VEHICLE_SLOT_COMPONENTS
             and id(c) not in run.vehicle_slot_component_ids
         ):
             run.vehicle_slot_components.append(c)
@@ -718,7 +837,7 @@ def _update_vehicle_slots(run, components):
         run.vehicle_slots = run.vehicle_slot_components[0]["slots"]
         run.vehicle_slot_lookup = run.cache.slot_lookup(
             run.vehicle_slots,
-            build_slot_lookup,
+            slot_lookup,
         )
 
 
@@ -734,7 +853,7 @@ def _resolver_slot_lookups(run, components):
             and name in base_slot_component_lookups
         ):
             continue
-        lookups[name] = run.cache.slot_lookup(comp.get("slots"), build_slot_lookup)
+        lookups[name] = run.cache.slot_lookup(comp.get("slots"), slot_lookup)
     return lookups
 
 
@@ -895,19 +1014,38 @@ def _appearance_handler_context(run, operations, setup):
     )
 
 
-def _import_appearance(run, operations, index, appearance_plan, appearance_progress):
-    request = run.request
+def _import_appearance(
+    run, operations, index, appearance_plan, appearance_progress, owned
+):
     display_app_name = appearance_plan.display_name
-    app_name = appearance_plan.resolved_name
     _LOG.info(
         "Importing appearance %d of %d: %s",
         index + 1,
         len(run.entity_plan.appearance_plans),
         display_app_name,
     )
-    appearance_progress.note(display_app_name, force=True)
     app_start_time = time.time()
     ent_coll = _appearance_collection(run, index, appearance_plan)
+    _import_components(
+        run, operations, appearance_plan, appearance_progress, ent_coll, owned
+    )
+    _record_appearance(run, ent_coll)
+    _LOG.debug(
+        "Appearance %s imported in %.3f seconds",
+        display_app_name,
+        time.time() - app_start_time,
+    )
+    return ent_coll
+
+
+def _import_components(
+    run, operations, appearance_plan, appearance_progress, ent_coll, owned
+):
+    """Import the components of one appearance's plan that owned accepts into ent_coll"""
+    request = run.request
+    display_app_name = appearance_plan.display_name
+    app_name = appearance_plan.resolved_name
+    appearance_progress.note(display_app_name, force=True)
     chunks = appearance_plan.chunks or run.parsed_ent.component_data
     lookups = _appearance_lookups(run, appearance_plan, chunks)
     components = _appearance_components(run, appearance_plan, chunks, lookups[3])
@@ -929,10 +1067,14 @@ def _import_appearance(run, operations, index, appearance_plan, appearance_progr
     transform_resolver = _appearance_transform_resolver(
         run, components, (parent_transform_lookup, skinning_lookup), placements
     )
-    if index == 0 and request.include_collisions and request.include_mesh_colliders:
-        _collect_embedded_physics(run, components, transform_resolver)
-    if index == 0 and request.include_collisions and request.include_entity_colliders:
-        _collect_appearance_colliders(run, appearance_plan, chunks, transform_resolver)
+    if not run.colliders_collected:
+        run.colliders_collected = True
+        if request.include_collisions and request.include_mesh_colliders:
+            _collect_embedded_physics(run, components, transform_resolver)
+        if request.include_collisions and request.include_entity_colliders:
+            _collect_appearance_colliders(
+                run, appearance_plan, chunks, transform_resolver
+            )
     handler_context = _appearance_handler_context(
         run,
         operations,
@@ -952,7 +1094,11 @@ def _import_appearance(run, operations, index, appearance_plan, appearance_progr
     )
     appearance_progress.advance(detail=f"{display_app_name}: setup")
     _run_animator_components(
-        run, components.index, handler_context, appearance_progress, display_app_name
+        run,
+        components.index,
+        handler_context,
+        (appearance_progress, display_app_name),
+        owned,
     )
     _run_mesh_components(
         run,
@@ -960,6 +1106,7 @@ def _import_appearance(run, operations, index, appearance_plan, appearance_progr
         components.index,
         handler_context,
         (appearance_progress, display_app_name),
+        owned,
     )
     if operations.widgets is not None:
         _run_widget_components(
@@ -968,23 +1115,18 @@ def _import_appearance(run, operations, index, appearance_plan, appearance_progr
             components.index,
             handler_context,
             (appearance_progress, display_app_name),
+            owned,
         )
     if operations.lights is not None:
         appearance_progress.note(f"{display_app_name}: lights", force=True)
-        _run_light_components(run, operations, components, handler_context)
-    _record_appearance(run, appearance_plan, ent_coll, app_name)
-    _LOG.debug(
-        "Appearance %s imported in %.3f seconds",
-        display_app_name,
-        time.time() - app_start_time,
-    )
-    return ent_coll
+        _run_light_components(run, operations, components, handler_context, owned)
 
 
-def _run_animator_components(
-    run, appearance_index, handler_context, appearance_progress, display_app_name
-):
+def _run_animator_components(run, appearance_index, handler_context, progress, owned):
+    appearance_progress, display_app_name = progress
     for c in appearance_index.transform_animator_components:
+        if not owned(c):
+            continue
         comp_name = component_name(c)
         child_state = child_import_savepoint()
         try:
@@ -1012,10 +1154,14 @@ def _run_mesh_component(operations, c, handler_context):
     return handler.execute(c, handler_context)
 
 
-def _run_mesh_components(run, operations, appearance_index, handler_context, progress):
+def _run_mesh_components(
+    run, operations, appearance_index, handler_context, progress, owned
+):
     request = run.request
     appearance_progress, display_app_name = progress
     for c in appearance_index.mesh_components:
+        if not owned(c):
+            continue
         if light_component_skipped(
             c.get("$type"),
             include_lights=request.include_lights,
@@ -1051,10 +1197,12 @@ def _run_mesh_components(run, operations, appearance_index, handler_context, pro
 
 
 def _run_widget_components(
-    run, operations, appearance_index, handler_context, progress
+    run, operations, appearance_index, handler_context, progress, owned
 ):
     appearance_progress, display_app_name = progress
     for c in appearance_index.widget_components:
+        if not owned(c):
+            continue
         comp_name = component_name(c)
         child_state = child_import_savepoint()
         try:
@@ -1078,8 +1226,10 @@ def _run_widget_components(
         _warn_once(run.warnings, message)
 
 
-def _run_light_components(run, operations, components, handler_context):
+def _run_light_components(run, operations, components, handler_context, owned):
     for c in (*components.lights, *components.light_channels):
+        if not owned(c):
+            continue
         comp_name = component_name(c)
         child_state = child_import_savepoint()
         try:
@@ -1094,23 +1244,9 @@ def _run_light_components(run, operations, components, handler_context):
             _warn_once(run.warnings, message)
 
 
-def _record_appearance(run, appearance_plan, ent_coll, app_name):
-    ent_apps = run.parsed_ent.appearances
-    entry_index = appearance_plan.entity_appearance_index
-    record_imported_appearance(
-        ent_coll,
-        import_id=run.import_id,
-        ent_path=run.entity_source_path,
-        app_path=appearance_plan.app_resource_path,
-        app_depot=appearance_plan.app_resource_depot,
-        appearance=app_name,
-        entry_name=(
-            cname_value(ent_apps[entry_index].get("name"), "")
-            if entry_index is not None and 0 <= entry_index < len(ent_apps)
-            else ""
-        ),
-        mesh_cache=run.signature_mesh_cache,
-    )
+def _record_appearance(run, ent_coll):
+    """Fingerprint the appearance's meshes as imported"""
+    fingerprint_meshes(ent_coll.all_objects, run.signature_mesh_cache)
 
 
 def _import_entity_collisions(run, operations):
@@ -1158,6 +1294,7 @@ def _import_entity_collisions(run, operations):
 
 def _import_entity_contents(run, progress):
     _plan_entity(run, progress)
+    _entity_collection(run)
     _build_entity_rig(run, progress)
     _import_mesh_masters(run, progress)
     operations = _entity_operations(run)
@@ -1194,13 +1331,32 @@ def _finish_child_of_inverse(warnings):
         _warn_once(warnings, message)
 
 
-def _link_entity_light_channels(request, session, warnings):
+def _light_link_scopes(run):
+    """Each imported appearance with the entity's own objects, or the entity collection when it has no appearances"""
+    entity = run.entity_collection
+    imported = tuple(run.session.imported_collections)
+    appearances = tuple(collection for collection in imported if collection != entity)
+    if entity is None or not appearances:
+        return tuple((collection, None) for collection in imported)
+    own = entity_own_objects(entity)
+    unlit = tuple(obj for obj in own if obj.type != "LIGHT")
+    # A light links over one appearance's receivers: the entity's own lights over those of the appearance that shows,
+    # which after a switch's import is the one it imported. Switching to another relinks them.
+    lit = entity_record(entity).shown if run.entity_created else appearances[-1]
+    return tuple(
+        (collection, (*collection.all_objects, *(own if collection == lit else unlit)))
+        for collection in appearances
+    )
+
+
+def _link_entity_light_channels(request, scopes, warnings):
     try:
         bpy.context.view_layer.update()
-        for imported_collection in session.imported_collections:
+        for imported_collection, objects in scopes:
             if request.lights_linked:
                 summary = rebuild_light_channel_links(
                     imported_collection,
+                    objects=objects,
                     mode="ENTITY",
                 )
                 _LOG.debug(
@@ -1216,7 +1372,10 @@ def _link_entity_light_channels(request, session, warnings):
                 unblock_near_geometry(imported_collection)
             if not request.light_channel_volumes_kept:
                 retire_light_channel_volumes(
-                    imported_collection, tuple(imported_collection.all_objects)
+                    imported_collection,
+                    objects
+                    if objects is not None
+                    else tuple(imported_collection.all_objects),
                 )
         mark_registered_reflection_probes_dirty(bpy.context.scene)
     except Exception as error:
@@ -1227,7 +1386,7 @@ def _link_entity_light_channels(request, session, warnings):
         _warn_once(warnings, message)
 
 
-def _finish_entity_import(request, session, image_failures, progress):
+def _finish_entity_import(request, session, image_failures, progress, light_scopes):
     warning_messages = session.warnings
     progress.set(94.0, "Finalizing constraints", force=True)
     if not request.defer_child_of_inverse:
@@ -1235,7 +1394,7 @@ def _finish_entity_import(request, session, image_failures, progress):
     if request.lights_linked or (
         request.light_channels_included and not request.light_channel_volumes_kept
     ):
-        _link_entity_light_channels(request, session, warning_messages)
+        _link_entity_light_channels(request, light_scopes, warning_messages)
     session.collect_document_issues()
     progress.set(100.0, "Complete", force=True)
     if request.transactional:
@@ -1295,7 +1454,9 @@ def _import_entity_impl(request: EntityImportRequest, *, progress=NO_PROGRESS):
             _import_entity_contents(run, progress)
         finally:
             rig = run.rig
-        return _finish_entity_import(request, session, image_failures, progress)
+        return _finish_entity_import(
+            request, session, image_failures, progress, _light_link_scopes(run)
+        )
     finally:
         end_image_failure_capture(image_failures)
         try:

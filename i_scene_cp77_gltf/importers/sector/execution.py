@@ -1971,7 +1971,6 @@ def _place_copied_mesh_instances(
             "cp77_instance_idx": instance_index,
             "mesh": meshname,
             "meshAppearance": mesh_appearance,
-            "appearanceName": mesh_appearance,
         }
         if extra_props:
             properties.update(extra_props)
@@ -1983,7 +1982,7 @@ def _place_copied_mesh_instances(
                     **dict(node_records(node, sector_name)),
                     cp77_node_data_index=inst.index,
                     mesh=meshname,
-                    appearanceName=mesh_appearance,
+                    meshAppearance=mesh_appearance,
                 )
             else:
                 assign_properties(placement_root, node, sector_name, **properties)

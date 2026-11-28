@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 from contextlib import nullcontext
 
@@ -13,29 +12,20 @@ from ...animation.domain.rig.naming import merged_bone_name
 from ...assetio.paths import absolute_local_path_key
 from ...assetio.values import json_text
 from ...bartmoss.geometry import float32_direction_length
-from ...bartmoss.hierarchy import model_matrices_to_local
 from ...bartmoss.weights import normalization_divisors
+from ...blender.armature_bones import store_bind_correction
 from ...blender.custom_normals import set_custom_normals_from_vertices
+from ...blender.entity.placement import store_resource_frame
 from ...blender.mesh import (
-    MESH_SOURCE_REST_SNAPSHOT_KEY,
-    SOURCE_FRAME_VALID_ATTRIBUTE,
     SOURCE_GEOMETRY_SIGNATURE_KEY,
-    SOURCE_MESH_EXTRAS_KEY,
-    SOURCE_NORMAL_ATTRIBUTE,
-    SOURCE_SHADING_SIGNATURE_KEY,
     SOURCE_SKIN_BINDING_KEY,
     SOURCE_SKIN_EXTRAS_KEY,
-    SOURCE_TANGENT_ATTRIBUTE,
-    SOURCE_TANGENT_FRAME_SIGNATURE_KEY,
-    SOURCE_TANGENT_SIGN_ATTRIBUTE,
-    TANGENT_SIGN_ATTRIBUTE,
-    TANGENT_SIGN_VALID_ATTRIBUTE,
-    geometry_and_tangent_frame_signatures,
-    shading_signature,
+    geometry_signature,
+    refresh_tangent_sign_attributes,
     store_source_vertex_indices,
 )
+from ...blender.mesh_appearances import record_glb_material_names
 from ...blender.mesh_validation import loop_vertex_indices
-from ...blender.morphs import store_source_morph_shading
 from ...blender.transactions import (
     DatablockImportTransaction,
     current_import_transaction,
@@ -46,7 +36,6 @@ from ...blender.transactions import (
 )
 from ...core.log import get_logger, is_enabled, log_once
 from ...gltf.provenance import ORIGIN_PLUGIN, mark_origin
-from ...redSpace.contracts import SOURCE_REST_SPACE_CONTRACT
 from ...redSpace.transforms import gltf_relative_to_blender
 from ..rig.gltf import build_rest_armature_from_binding
 from ..rig.reader import set_armature_model_space_matrices
@@ -66,8 +55,6 @@ _LOG = get_logger(__name__)
 _BIND_ROLL_QUANTIZATION_LIMIT = 2.0 * BIND_MATRIX_TOLERANCE
 _BIND_MATRIX_HARD_LIMIT = 1.0e-2
 _WEIGHT_EPSILON = 1.0e-8
-_SOURCE_FRAME_VERSION_KEY = "cp77_source_frame_version"
-_SOURCE_FRAME_VERSION = 3
 _SOURCE_NODE_EXTRAS_KEY = "cp77_direct_node_extras"
 _SOURCE_DOCUMENT_METADATA_KEY = "cp77_direct_document_metadata"
 _SOURCE_SCENE_METADATA_KEY = "cp77_direct_scene_metadata"
@@ -214,150 +201,6 @@ def _apply_custom_normals(mesh, submesh):
         submesh.normals,
         label=f"direct mesh {submesh.name!r}",
     )
-
-
-def _source_frame_attribute(mesh, name, data_type):
-    attribute = mesh.attributes.get(name)
-    if attribute is not None and (
-        getattr(attribute, "domain", None) != "POINT"
-        or getattr(attribute, "data_type", None) != data_type
-    ):
-        mesh.attributes.remove(attribute)
-        attribute = None
-    if attribute is None:
-        attribute = mesh.attributes.new(
-            name=name,
-            type=data_type,
-            domain="POINT",
-        )
-    return attribute
-
-
-def _source_frame_attribute_available(mesh, name, data_type):
-    attributes = getattr(mesh, "attributes", None)
-    if attributes is None:
-        return False
-    attribute = attributes.get(name)
-    return (
-        attribute is not None
-        and getattr(attribute, "domain", None) == "POINT"
-        and getattr(attribute, "data_type", None) == data_type
-        and len(attribute.data) == len(mesh.vertices)
-    )
-
-
-def source_frame_attributes_available(mesh):
-    if int(mesh.get(_SOURCE_FRAME_VERSION_KEY, 0) or 0) != _SOURCE_FRAME_VERSION:
-        return False
-    return all(
-        (
-            _source_frame_attribute_available(
-                mesh, SOURCE_NORMAL_ATTRIBUTE, "FLOAT_VECTOR"
-            ),
-            _source_frame_attribute_available(
-                mesh, SOURCE_TANGENT_ATTRIBUTE, "FLOAT_VECTOR"
-            ),
-            _source_frame_attribute_available(
-                mesh, SOURCE_TANGENT_SIGN_ATTRIBUTE, "FLOAT"
-            ),
-            _source_frame_attribute_available(
-                mesh, SOURCE_FRAME_VALID_ATTRIBUTE, "FLOAT"
-            ),
-        )
-    )
-
-
-def ensure_source_frame_attributes(mesh, submesh):
-    mesh[SOURCE_SHADING_SIGNATURE_KEY] = shading_signature(mesh)
-    normals = submesh.normals
-    tangents = submesh.tangents
-    normal_ready = normals is not None and len(normals) == len(mesh.vertices)
-    tangent_ready = tangents is not None and len(tangents) == len(mesh.vertices)
-    frame_ready = normal_ready and tangent_ready
-
-    attributes = getattr(mesh, "attributes", None)
-    if attributes is not None:
-        frame_valid = attributes.get(SOURCE_FRAME_VALID_ATTRIBUTE)
-        if frame_valid is not None:
-            attributes.remove(frame_valid)
-
-    if not normal_ready and SOURCE_GEOMETRY_SIGNATURE_KEY in mesh:
-        del mesh[SOURCE_GEOMETRY_SIGNATURE_KEY]
-    if not tangent_ready and SOURCE_TANGENT_FRAME_SIGNATURE_KEY in mesh:
-        del mesh[SOURCE_TANGENT_FRAME_SIGNATURE_KEY]
-
-    geometry_signature = ""
-    tangent_signature = ""
-    if normal_ready or tangent_ready:
-        geometry_signature, tangent_signature = geometry_and_tangent_frame_signatures(
-            mesh
-        )
-
-    if normal_ready:
-        normal = _source_frame_attribute(
-            mesh,
-            SOURCE_NORMAL_ATTRIBUTE,
-            "FLOAT_VECTOR",
-        )
-        normal.data.foreach_set(
-            "vector",
-            np.ascontiguousarray(normals, dtype=np.float32).reshape(-1),
-        )
-        if geometry_signature:
-            mesh[SOURCE_GEOMETRY_SIGNATURE_KEY] = geometry_signature
-
-    if tangent_ready:
-        tangent = _source_frame_attribute(
-            mesh,
-            SOURCE_TANGENT_ATTRIBUTE,
-            "FLOAT_VECTOR",
-        )
-        tangent.data.foreach_set(
-            "vector",
-            np.ascontiguousarray(tangents[:, :3], dtype=np.float32).reshape(-1),
-        )
-        source_sign = np.ascontiguousarray(tangents[:, 3], dtype=np.float32)
-        shading_sign_values = source_sign
-        sign = _source_frame_attribute(
-            mesh,
-            SOURCE_TANGENT_SIGN_ATTRIBUTE,
-            "FLOAT",
-        )
-        sign.data.foreach_set("value", source_sign)
-        shading_sign = _source_frame_attribute(
-            mesh,
-            TANGENT_SIGN_ATTRIBUTE,
-            "FLOAT",
-        )
-        shading_sign.data.foreach_set("value", shading_sign_values)
-        shading_valid = _source_frame_attribute(
-            mesh,
-            TANGENT_SIGN_VALID_ATTRIBUTE,
-            "FLOAT",
-        )
-        shading_valid.data.foreach_set(
-            "value",
-            np.ones(len(tangents), dtype=np.float32),
-        )
-        if tangent_signature:
-            mesh[SOURCE_TANGENT_FRAME_SIGNATURE_KEY] = tangent_signature
-
-    if frame_ready:
-        mesh[_SOURCE_FRAME_VERSION_KEY] = _SOURCE_FRAME_VERSION
-        frame_valid = _source_frame_attribute(
-            mesh,
-            SOURCE_FRAME_VALID_ATTRIBUTE,
-            "FLOAT",
-        )
-        frame_valid.data.foreach_set(
-            "value",
-            np.ones(len(mesh.vertices), dtype=np.float32),
-        )
-
-    if not frame_ready and _SOURCE_FRAME_VERSION_KEY in mesh:
-        del mesh[_SOURCE_FRAME_VERSION_KEY]
-
-    return frame_ready
 
 
 def _resolve_target_bone_name(armature, source_name):
@@ -558,7 +401,7 @@ def _finish_submesh_object(
     submesh,
     loop_vertices,
     *,
-    preserve_source_frame: bool = True,
+    bulk_master: bool = False,
 ):
     mesh = obj.data
     _apply_uv_layers(mesh, submesh, loop_vertices)
@@ -566,14 +409,9 @@ def _finish_submesh_object(
     _apply_shape_keys(obj, submesh)
     _apply_custom_normals(mesh, submesh)
     mesh.update()
-    if preserve_source_frame:
-        ensure_source_frame_attributes(mesh, submesh)
-    store_source_morph_shading(
-        obj,
-        submesh.morph_normals,
-        submesh.morph_tangents,
-        position_deltas=submesh.morph_targets,
-    )
+    if not bulk_master:
+        mesh[SOURCE_GEOMETRY_SIGNATURE_KEY] = geometry_signature(mesh)
+        refresh_tangent_sign_attributes(mesh)
     if submesh.source_vertex_indices is not None:
         store_source_vertex_indices(mesh, submesh.source_vertex_indices)
 
@@ -764,47 +602,11 @@ def _set_created_armature_bind_pose(armature, skin, expected_matrices):
     return corrected_error, True
 
 
-def _authoritative_source_rest_snapshot(armature, skin, global_matrices):
-    relative = model_matrices_to_local(
-        global_matrices, skin.parent_indices, skin.topological_joint_indices
-    )
-
-    snapshot = {
-        "version": 2,
-        "space": SOURCE_REST_SPACE_CONTRACT,
-        "boneNames": list(skin.bone_names),
-        "boneParentIndexes": [int(value) for value in skin.parent_indices],
-        "matrices": relative.reshape(len(relative), 16).tolist(),
-    }
-    target_matrices = []
-    for source_name in skin.bone_names:
+def _store_bind_corrections(armature, skin, expected_matrices):
+    for source_name, expected in zip(skin.bone_names, expected_matrices):
         target_name = _resolve_target_bone_name(armature, source_name)
-        if target_name is None:
-            target_matrices = []
-            break
-        target_matrices.append(
-            np.asarray(
-                armature.data.bones[target_name].matrix_local,
-                dtype=np.float64,
-            )
-        )
-    if target_matrices:
-        snapshot["targetMatrices"] = (
-            np.asarray(target_matrices, dtype=np.float64)
-            .reshape(len(target_matrices), 16)
-            .tolist()
-        )
-    return snapshot
-
-
-def _store_authoritative_source_rest(armature, skin, global_matrices):
-    snapshot = _authoritative_source_rest_snapshot(armature, skin, global_matrices)
-    armature[MESH_SOURCE_REST_SNAPSHOT_KEY] = json.dumps(
-        snapshot,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return snapshot
+        if target_name is not None:
+            store_bind_correction(armature.data.bones[target_name], expected)
 
 
 def _configure_armature_bind_pose(mesh_data, armature, created_armature):
@@ -818,15 +620,11 @@ def _configure_armature_bind_pose(mesh_data, armature, created_armature):
             skin,
             expected,
         )
-        _store_authoritative_source_rest(
-            armature,
-            skin,
-            expected,
-        )
         missing = ()
     else:
         error, missing = _armature_bind_error(armature, skin, expected)
         corrected = False
+    _store_bind_corrections(armature, skin, expected)
 
     return error, corrected, missing
 
@@ -835,6 +633,8 @@ def _set_object_bind_transform(obj, submesh, armature):
     matrix = Matrix(
         tuple(tuple(float(value) for value in row) for row in submesh.node_matrix_red)
     )
+    # Wherever the object is later put in an entity, the mesh file holds it in this frame.
+    store_resource_frame(obj, matrix)
     if armature is None:
         obj.matrix_world = matrix
         return
@@ -1017,20 +817,12 @@ def _import_mesh_glb_impl(
     bind_error = 0.0
     bind_corrected = False
     missing_bind_bones = ()
-    source_rest_snapshot = None
     if resolved_armature is not None:
         bind_error, bind_corrected, missing_bind_bones = _configure_armature_bind_pose(
             mesh_data,
             resolved_armature,
             created_armature,
         )
-        source_skin, source_bind_matrices = _expected_bind_bone_matrices(mesh_data)
-        if source_skin is not None and source_bind_matrices is not None:
-            source_rest_snapshot = _authoritative_source_rest_snapshot(
-                resolved_armature,
-                source_skin,
-                source_bind_matrices,
-            )
 
     if created_armature:
         mark_origin(
@@ -1044,9 +836,6 @@ def _import_mesh_glb_impl(
 
     document_metadata_json = json_text(mesh_data.document_metadata)
     scene_metadata_json = json_text(mesh_data.scene_metadata)
-    source_rest_snapshot_json = (
-        json_text(source_rest_snapshot) if source_rest_snapshot is not None else ""
-    )
     skin_binding_json = {
         skin_index: json_text(_source_skin_binding_snapshot(skin))
         for skin_index, skin in mesh_data.skins.items()
@@ -1055,8 +844,6 @@ def _import_mesh_glb_impl(
         skin_index: json_text(skin.extras)
         for skin_index, skin in mesh_data.skins.items()
     }
-    if source_rest_snapshot_json:
-        target_collection[MESH_SOURCE_REST_SNAPSHOT_KEY] = source_rest_snapshot_json
 
     created = []
     audits = []
@@ -1091,14 +878,16 @@ def _import_mesh_glb_impl(
             obj,
             submesh,
             loop_vertices,
-            preserve_source_frame=not bulk_master,
+            bulk_master=bulk_master,
         )
         mark_origin(
             obj,
             ORIGIN_PLUGIN,
             source_path=filepath,
         )
-        _store_json_property(obj, SOURCE_MESH_EXTRAS_KEY, submesh.mesh_extras)
+        if bulk_master:
+            # Entity and sector meshes keep their appearance table here; plain imports record it as appearances.
+            record_glb_material_names(obj.data, submesh.material_names)
         _store_json_property(obj, _SOURCE_NODE_EXTRAS_KEY, submesh.node_extras)
         if not bulk_master:
             obj[_SOURCE_DOCUMENT_METADATA_KEY] = document_metadata_json
@@ -1106,8 +895,6 @@ def _import_mesh_glb_impl(
         if submesh.skin_index is not None:
             obj[SOURCE_SKIN_EXTRAS_KEY] = skin_extras_json[submesh.skin_index]
             obj[SOURCE_SKIN_BINDING_KEY] = skin_binding_json[submesh.skin_index]
-            if source_rest_snapshot_json:
-                obj[MESH_SOURCE_REST_SNAPSHOT_KEY] = source_rest_snapshot_json
         if 0 <= appearance_index < len(submesh.material_names):
             obj["cp77_material_name"] = submesh.material_names[appearance_index]
         obj["cp77_imported_mesh"] = True

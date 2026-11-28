@@ -1,6 +1,7 @@
 from types import MappingProxyType
 
 from ...assetio.values import cname_value
+from ...entity.domain.document import DEFAULT_SLOT_OWNERS, slot_lookup
 from ...entity.domain.entity_data import component_name
 from .model import ParsedEntity
 
@@ -20,17 +21,6 @@ def _build_app_lookup(appearances):
         if name:
             by_name.setdefault(name, index)
     return appearance_names, by_appearance, by_name
-
-
-def _build_slot_lookup(slots):
-    lookup = {}
-    for slot in slots or ():
-        if type(slot) is not dict:
-            continue
-        name = cname_value(slot.get("slotName"))
-        if name:
-            lookup.setdefault(name, slot)
-    return lookup
 
 
 def _index_components(components, component_data):
@@ -57,13 +47,13 @@ def _index_components(components, component_data):
         if name:
             components_by_name.setdefault(name, component)
             all_components_by_name.setdefault(name, component)
-            if vehicle_slot_component is None and name in ("vehicle_slots", "slots"):
+            if vehicle_slot_component is None and name in DEFAULT_SLOT_OWNERS:
                 vehicle_slot_component = component
         slots = component.get("slots")
         if type(slots) is list:
             slot_components.append(component)
             if name and name not in slot_component_lookups:
-                slot_component_lookups[name] = _build_slot_lookup(slots)
+                slot_component_lookups[name] = slot_lookup(slots)
         if component.get("$type") == "entLightChannelComponent":
             root_light_channels.append(component)
 
@@ -131,8 +121,9 @@ def parse_entity_document(data):
         else []
     )
     appearance_names, by_appearance, by_name = _build_app_lookup(appearances)
+    default_entry = cname_value(root.get("defaultAppearance"))
     default_appearance = _normalize_default_appearance(
-        cname_value(root.get("defaultAppearance")),
+        default_entry,
         appearances,
         by_appearance,
         by_name,
@@ -145,6 +136,7 @@ def parse_entity_document(data):
         appearances_by_appearance=MappingProxyType(by_appearance),
         appearances_by_name=MappingProxyType(by_name),
         default_appearance=default_appearance,
+        default_entry=default_entry,
         component_dicts=tuple(components),
         component_data=tuple(component_data),
         all_components=all_components,

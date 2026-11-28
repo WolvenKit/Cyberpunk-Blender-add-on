@@ -23,7 +23,6 @@ def export_anims_glb_direct(
     filepath: str,
     armature,
     *,
-    export_tracks: bool = True,
     active_action_only: bool = False,
     selected_action_names=None,
     source_rig_path: str = "",
@@ -31,7 +30,6 @@ def export_anims_glb_direct(
 ) -> dict:
     document, binary, summary = build_direct_animation_glb(
         armature,
-        export_tracks=export_tracks,
         active_action_only=active_action_only,
         selected_action_names=selected_action_names,
         source_rig_path=source_rig_path,
@@ -55,7 +53,6 @@ def export_animation(
     filepath: str,
     armatures,
     *,
-    export_tracks: bool = True,
     active_action_only: bool = False,
     selected_action_names=None,
     source_rig_path: str = "",
@@ -81,7 +78,6 @@ def export_animation(
     return export_anims_glb_direct(
         filepath,
         armature,
-        export_tracks=export_tracks,
         active_action_only=active_action_only,
         selected_action_names=selected_action_names,
         source_rig_path=source_rig_path,

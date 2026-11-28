@@ -12,8 +12,18 @@ from ...animation.domain.rig.assembly import merge_rig_datas
 from ...animation.domain.rig.ordering import promote_rig_base
 from ...animation.services.rig.repository import stored_rig_document
 from ...assetio.documents import file_identity
-from ...assetio.paths import depot_path, depot_path_key, local_path_key
+from ...assetio.paths import (
+    depot_path,
+    depot_path_key,
+    local_path_key,
+    windows_long_path,
+)
 from ...blender.armature_edit import assembly_name, atomic_armature_update
+from ...blender.entity.records import (
+    appearance_record,
+    entity_record,
+    rig_parts,
+)
 from ...blender.entity.transforms import (
     cache_armature_bones,
     is_live_armature_object,
@@ -22,12 +32,14 @@ from ...blender.entity.transforms import (
 from ...blender.identity import rna_identity
 from ...blender.rig_metadata import (
     effective_metarig_part_ledger,
+    metarig_part_ledger,
     source_rig_part_bindings,
     stored_json_array,
 )
 from ...blender.transactions import track_created_datablock, track_mutation
 from ...core.log import debug_exception, get_logger, is_enabled, log_once
 from ...entity.domain.entity_data import component_name
+from ...entity.model.records import merged_parts, part_ledger
 from ...gltf.provenance import GLBProvenanceError, read_glb_json
 from ..animation.document import import_anims_glb_to_armature
 from ..rig.reader import (
@@ -231,37 +243,50 @@ def reconcile_existing_metarig_parts(
     return existing_rig
 
 
+def reconcile_entity_rig(entity_collection, appearance_collection=None) -> None:
+    """Make the entity's armature carry the entity's rig parts and the appearance's, in merge order"""
+    entity = entity_record(entity_collection)
+    if entity is None or not is_live_armature_object(entity.rig):
+        return
+    entity_parts = merged_parts(rig_parts(entity), ())
+    appearance = appearance_record(appearance_collection)
+    parts = merged_parts(entity_parts, rig_parts(appearance) if appearance else ())
+    if not parts:
+        return
+    ledger = part_ledger(parts)
+
+    def keys(entries):
+        return [
+            (local_path_key(entry["path"]), bool(entry["user_addition"]))
+            for entry in entries
+        ]
+
+    # An armature that already carries these parts, as one just built for the appearance does, is left as it is.
+    if keys(ledger) == keys(metarig_part_ledger(entity.rig)):
+        return
+    reconcile_existing_metarig_overlay(entity.rig, ledger, len(entity_parts))
+
+
 @atomic_armature_update
 def reconcile_existing_metarig_overlay(
     existing_rig,
-    base_source_paths,
-    overlay_source_paths,
+    ledger,
+    base_count: int,
     *,
     rig_repository=None,
 ):
+    """Rebuild the armature from a part ledger in merge order, its first base_count parts the entity's own"""
     if not is_live_armature_object(existing_rig):
         raise ValueError("An existing MetaRig armature is required")
-
-    base_sources = tuple(str(path or "") for path in base_source_paths if path)
-    overlay_sources = tuple(str(path or "") for path in overlay_source_paths if path)
-    combined_sources = tuple(dict.fromkeys((*base_sources, *overlay_sources)))
-    if not combined_sources:
+    ledger = tuple(ledger)
+    if not ledger:
         raise ValueError("The appearance does not define a usable MetaRig composition")
-
-    ledger = effective_metarig_part_ledger(existing_rig, combined_sources)
-    base_source_keys = {local_path_key(path) for path in base_sources}
-    overlay_source_keys = {local_path_key(path) for path in overlay_sources}
-    base_ledger = tuple(
-        entry
-        for entry in ledger
-        if entry.get("user_addition")
-        or local_path_key(str(entry.get("source_path", "") or "")) in base_source_keys
+    base_ledger, overlay_ledger = ledger[:base_count], ledger[base_count:]
+    base_sources = tuple(
+        str(entry["source_path"] or entry["path"]) for entry in base_ledger
     )
-    overlay_ledger = tuple(
-        entry
-        for entry in ledger
-        if local_path_key(str(entry.get("source_path", "") or ""))
-        in overlay_source_keys
+    overlay_sources = tuple(
+        str(entry["source_path"] or entry["path"]) for entry in overlay_ledger
     )
 
     paths = tuple(str(entry["path"]) for entry in ledger)
@@ -270,7 +295,8 @@ def reconcile_existing_metarig_overlay(
     missing = [
         path
         for path in paths
-        if not os.path.isfile(path) and stored_rig_document(path) is None
+        if not os.path.isfile(windows_long_path(path))
+        and stored_rig_document(path) is None
     ]
     if missing:
         raise FileNotFoundError("Rig export not found: " + ", ".join(missing[:4]))
@@ -280,13 +306,7 @@ def reconcile_existing_metarig_overlay(
     if invalid:
         raise ValueError("Rig export could not be parsed: " + ", ".join(invalid[:4]))
 
-    base_path_keys = {local_path_key(path) for path in base_paths}
-    base_rig_datas = [
-        data
-        for entry, data in zip(ledger, rig_datas)
-        if entry.get("user_addition")
-        or local_path_key(str(entry.get("path", "") or "")) in base_path_keys
-    ]
+    base_rig_datas = rig_datas[:base_count]
     base_rig_data = None
     if base_rig_datas:
         base_rig_data = merge_rig_datas(
@@ -429,7 +449,7 @@ def unregister_rig_cache_handlers() -> None:
 
 
 def _clear_instance_rig_metadata(armature) -> None:
-    for key in ("cp77_entity_file", "componentName", "animset", _RIG_PROTOTYPE_MARKER):
+    for key in ("componentName", "animset", _RIG_PROTOTYPE_MARKER):
         try:
             if key in armature:
                 del armature[key]
@@ -466,7 +486,7 @@ def _store_armature_prototype(cache_key: str, armature) -> None:
         _remove_armature_prototype(old_prototype)
 
 
-def _clone_armature_prototype(cache_key: str, object_name: str):
+def _clone_armature_prototype(cache_key: str, object_name: str, collection=None):
     prototype = _RIG_ARMATURE_PROTOTYPE_CACHE.get(cache_key)
     if (
         not is_live_armature_object(prototype)
@@ -487,7 +507,7 @@ def _clone_armature_prototype(cache_key: str, object_name: str):
             clone.animation_data_clear()
         _clear_instance_rig_metadata(clone)
 
-        rig_collection_for(object_name).objects.link(clone)
+        (collection or rig_collection_for(object_name)).objects.link(clone)
         try:
             clone.hide_set(False)
         except RuntimeError:
@@ -534,7 +554,7 @@ def _use_animation_frame_rate(scene):
     )
 
 
-def import_animset_to_metarig(anim_path, rig, ent_name="", import_tracks=True):
+def import_animset_to_metarig(anim_path, rig):
     if not anim_path:
         return False
     if not is_live_armature_object(rig):
@@ -546,14 +566,11 @@ def import_animset_to_metarig(anim_path, rig, ent_name="", import_tracks=True):
     summary = import_anims_glb_to_armature(
         anim_path,
         rig,
-        import_tracks=import_tracks,
         verbose=is_enabled("DEBUG", _LOG),
         assign_action=False,
     )
     cache_armature_bones(rig)
     rig["animset"] = anim_path
-    if ent_name:
-        rig["cp77_entity_file"] = ent_name + ".ent.json"
     _LOG.debug(
         "Imported %d animations directly onto JSON MetaRig %s",
         summary["animation_count"],
@@ -563,7 +580,7 @@ def import_animset_to_metarig(anim_path, rig, ent_name="", import_tracks=True):
 
 
 def ensure_armature_from_rig_jsons(
-    rig_json_paths, ent_name="", merged_rig_data=None, rig_repository=None
+    rig_json_paths, ent_name="", merged_rig_data=None, rig_repository=None, collection=None
 ):
     ordered_paths = []
     ordered_keys = []
@@ -589,14 +606,12 @@ def ensure_armature_from_rig_jsons(
 
     merged_name = (ent_name + "_rig") if ent_name else "merged_rig"
     prototype_key = _rig_prototype_key(merged_key, ordered_paths)
-    prototype_clone = _clone_armature_prototype(prototype_key, merged_name)
+    prototype_clone = _clone_armature_prototype(prototype_key, merged_name, collection)
     if prototype_clone is not None:
         _RIG_ARMATURE_OBJECT_CACHE[merged_key] = prototype_clone
         prototype_clone["rig"] = ordered_paths[0]
         prototype_clone["cp77_source_rig_file"] = merged_key
         prototype_clone["cp77_rig_merge_order"] = list(ordered_paths)
-        if ent_name:
-            prototype_clone["cp77_entity_file"] = ent_name + ".ent.json"
         return prototype_clone
     if merged_rig_data is not None:
         source_document = merged_rig_document(
@@ -609,6 +624,7 @@ def ensure_armature_from_rig_jsons(
             "A-Pose",
             source_rig_file=merged_key,
             source_document=source_document,
+            collection=collection,
         )
     else:
         created = create_armature_from_rig_files(
@@ -616,6 +632,7 @@ def ensure_armature_from_rig_jsons(
             merged_name,
             source_label=merged_key,
             rig_repository=rig_repository,
+            collection=collection,
         )
     armature = created if getattr(created, "type", None) == ARMATURE_TYPE else None
     if armature is not None:
@@ -624,8 +641,6 @@ def ensure_armature_from_rig_jsons(
         armature["rig"] = ordered_paths[0]
         armature["cp77_source_rig_file"] = merged_key
         armature["cp77_rig_merge_order"] = list(ordered_paths)
-        if ent_name:
-            armature["cp77_entity_file"] = ent_name + ".ent.json"
         _store_armature_prototype(prototype_key, armature)
     return armature
 
@@ -756,9 +771,21 @@ class EntityRigService:
         self.animation_files_provider = None
         return self.animation_files
 
-    def build(self, rig_plan: Any, existing_rig: Any = None) -> EntityRigRuntime:
+    def build(
+        self, rig_plan: Any, existing_rig: Any = None, collection: Any = None
+    ) -> EntityRigRuntime:
+        names = {plan.component_name for plan in rig_plan.components}
+        fed_ids = {
+            id(plan.component)
+            for plan in rig_plan.components
+            if plan.control_target in names
+        }
+
+        def fed(component):
+            return id(component) in fed_ids
+
         ordered_components = tuple(
-            promote_rig_base(rig_plan.ordered_components, component_name)
+            promote_rig_base(rig_plan.ordered_components, component_name, fed)
         )
         base_component_ids = {
             id(component)
@@ -817,7 +844,7 @@ class EntityRigService:
             loaded_rigs.append((component, rig_name, rig_json_path, rig_data, rig_json))
 
         loaded_components = promote_rig_base(
-            [record[0] for record in loaded_rigs], component_name
+            [record[0] for record in loaded_rigs], component_name, fed
         )
         record_by_identity = {id(record[0]): record for record in loaded_rigs}
         loaded_rigs = [
@@ -971,6 +998,7 @@ class EntityRigService:
                     self.entity_name,
                     merged_rig_data=merged_rig_data,
                     rig_repository=self.resources.rigs,
+                    collection=collection,
                 )
             if is_live_armature_object(runtime.rig):
                 cache_armature_bones(runtime.rig)
@@ -1010,14 +1038,6 @@ class EntityRigService:
                     properties["cp77_metarig_base_definition_hash"] = (
                         rig_data_definition_hash(base_rig_data)
                     )
-                for key, default in (
-                    ("cp77_metarig_part_overrides", "{}"),
-                    ("cp77_metarig_user_additions", "[]"),
-                    ("cp77_metarig_removed_parts", "[]"),
-                    ("cp77_metarig_removed_slots", "[]"),
-                ):
-                    if key not in runtime.rig:
-                        properties[key] = default
                 if is_live_armature_object(existing_rig):
                     _apply_imported_composition(
                         existing_rig,
@@ -1077,12 +1097,7 @@ class EntityRigService:
             self.warnings.append(message)
             return
         try:
-            summary = import_animset_to_metarig(
-                anim_path,
-                runtime.rig,
-                self.entity_name,
-                import_tracks=True,
-            )
+            summary = import_animset_to_metarig(anim_path, runtime.rig)
         except Exception as exc:
             message = (
                 f"direct animation import failed for "

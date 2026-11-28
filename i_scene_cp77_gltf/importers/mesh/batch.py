@@ -25,7 +25,7 @@ class GlbBatchRequest:
     image_format: str
     hide_armatures: bool
     import_garmentsupport: bool
-    import_tracks: bool
+    keep_clip_length: bool
     refresh_asset_index: bool
 
 
@@ -49,8 +49,8 @@ def _import_file(context, path, request, documents, resources, report_owner, war
             hide_armatures=request.hide_armatures,
             import_garmentsupport=request.import_garmentsupport,
             appearances=tuple(request.appearances),
-            import_tracks=request.import_tracks,
             animation_target=request.animation_target,
+            keep_clip_length=request.keep_clip_length,
             content_kind=kind,
         ),
         document_session=documents,

@@ -176,13 +176,10 @@ def _static_node_property_values(node, sector_name):
             )
         )
 
-    if "appearanceName" in data:
-        appearance_name = data["appearanceName"]["$value"]
-    elif "meshAppearance" in data:
-        appearance_name = data["meshAppearance"]["$value"]
-    else:
-        appearance_name = ""
-    values.append(("appearanceName", appearance_name))
+    # An entity node names its appearance appearanceName, a mesh node meshAppearance.
+    for key in ("appearanceName", "meshAppearance"):
+        if key in data:
+            values.append((key, data[key]["$value"]))
     return tuple((key, _id_property_safe_value(value)) for key, value in values)
 
 

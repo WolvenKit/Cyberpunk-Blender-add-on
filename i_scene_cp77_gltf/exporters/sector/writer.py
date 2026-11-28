@@ -11,7 +11,12 @@ from mathutils import Matrix, Quaternion, Vector
 
 from ...assetio.handles import HandleIndex
 from ...assetio.json_style import JsonStyle, styled_dumps
-from ...assetio.paths import depot_path_key, is_plain_file_name
+from ...assetio.paths import (
+    ARCHIVE_XL_PATH_LIMIT,
+    archive_xl_path_too_long,
+    depot_path_key,
+    is_plain_file_name,
+)
 from ...assetio.project_layout import ProjectLayout
 from ...assetio.sector_model import ParsedSector
 from ...assetio.streaming_block import SectorDescriptor, streaming_box
@@ -371,7 +376,13 @@ def _depot_path(project: ProjectLayout, name):
             f"{name}: a new sector is written to a file of its name, which cannot hold / \\ or :; "
             "rename it."
         )
-    return f"{project.name}\\{name}.streamingsector"
+    path = f"{project.name}\\{name}.streamingsector"
+    if archive_xl_path_too_long(path):
+        raise SectorExportError(
+            f"{path} runs past the {ARCHIVE_XL_PATH_LIMIT} characters of a depot path ArchiveXL hashes; "
+            "shorten the sector's or the project's name."
+        )
+    return path
 
 
 def _inplace_resource(owner, copies):

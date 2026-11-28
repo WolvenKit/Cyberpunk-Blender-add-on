@@ -20,6 +20,7 @@ from ....core.log import get_logger, log_once
 from ....entity.domain.entity_data import component_name
 from ....ink.domain.animation import load_animation
 from ....ink.services.library import load_library
+from ..records import record_component
 from ..registry import EntityComponentHandlerRegistry
 
 WIDGET_COMPONENT_TYPES = frozenset({"WorldWidgetComponent"})
@@ -155,18 +156,18 @@ class EntityWorldWidgetHandler:
         root.hide_render = True
         widget_collection.objects.link(root)
         root["cp77_type"] = "WorldWidgetComponent"
-        root["componentName"] = name
 
         target_roots = root_objects(target_objects)
+        frame = None
         if target_roots:
             root.parent = target_roots[0]
             root.matrix_parent_inverse = Matrix.Identity(4)
             root.matrix_basis = Matrix.Identity(4)
         else:
-            self._stamp_fallback_binding(root, component, context, name)
+            frame = self._stamp_fallback_binding(root, component, context, name)
+        record_component(context.entity_collection, component, obj=root, frame=frame)
 
         enabled = context.operations.is_component_enabled(component)
-        root["cp77_component_enabled"] = enabled
         if not enabled:
             root.hide_viewport = True
             root.hide_render = True
@@ -243,16 +244,11 @@ class EntityWorldWidgetHandler:
     @staticmethod
     def _stamp_fallback_binding(obj, component, context, name):
         resolver = context.transform_resolver
-        resolved_matrix, bind_name, slot_name, binding_type, _ = (
+        resolved_matrix, _bind, _slot, _binding_type, _ = (
             resolver.resolve_component_matrix(component)
         )
         obj.matrix_world = resolved_matrix
-        obj["componentName"] = name
-        obj["cp77_binding_type"] = binding_type
-        if bind_name:
-            obj["bindname"] = bind_name
-        if slot_name:
-            obj["slotName"] = slot_name
+        return resolved_matrix
 
 
 def register_widget_handlers(registry, options=None):

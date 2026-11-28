@@ -33,8 +33,8 @@ def import_glb_for_script(
     image_format=DEFAULT_IMAGE_FORMAT,
     hide_armatures=True,
     import_garmentsupport=True,
-    import_tracks=True,
     animation_target="AUTO",
+    keep_clip_length=True,
 ):
     context = bpy.context
     panel_props = getattr(context.scene, "cp77_panel_props", None)
@@ -49,8 +49,8 @@ def import_glb_for_script(
             hide_armatures=hide_armatures,
             import_garmentsupport=import_garmentsupport,
             appearances=_appearance_tuple(appearances),
-            import_tracks=import_tracks,
             animation_target=animation_target,
+            keep_clip_length=keep_clip_length,
         ),
     )
     return _raise_on_failure(result)

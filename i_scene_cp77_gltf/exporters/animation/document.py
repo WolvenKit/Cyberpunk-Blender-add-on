@@ -13,15 +13,9 @@ from ...animation.domain.rig.naming import merged_bone_name
 from ...animation.model.clip.binding import create_track_binding
 from ...animation.model.clip.metadata import (
     ACTION_FIELDS,
-    ANIMATION_EXTRAS_SNAPSHOT_KEY,
     FPS,
     SKIN_EXTRAS_SNAPSHOT_KEY,
-    SOURCE_CHANNELS_SNAPSHOT_KEY,
-    normalize_animation_extras,
-    source_channel_index,
-    track_payload_duration,
 )
-from ...animation.model.events.codec import event_array
 from ...animation.services.rig.export_source import load_animation_rig_export_source
 from ...assetio.paths import depot_path_key, same_local_path
 from ...assetio.values import plain_value
@@ -31,10 +25,11 @@ from ...bartmoss.hierarchy import (
     model_matrices_to_local,
     nearest_kept_ancestors,
 )
-from ...bartmoss.quaternion import normalize_sequence_xyzw
-from ...bartmoss.trs import compose_matrices, compose_matrices_wxyz, decompose_matrices
+from ...bartmoss.quaternion import normalize_sequence_xyzw, slerp_xyzw
+from ...bartmoss.trs import compose_matrices_wxyz, decompose_matrices
 from ...blender.action_metadata import (
     action_export_name,
+    action_frame_range,
     action_source_rest,
     ensure_action_defaults,
     load_json_snapshot,
@@ -46,19 +41,17 @@ from ...blender.armature import (
     rest_model_matrices,
 )
 from ...blender.armature_bones import rig_space_contract
-from ...blender.event_storage import save_events_to_idproperty
+from ...blender.event_storage import event_payload
 from ...blender.keyframes import (
     action_curve_map,
     curve_key_frames,
     evaluate_property,
     get_action_fcurves,
-    property_curve_fingerprint,
     property_sampling,
-    transform_curve_fingerprint,
 )
 from ...blender.rig_metadata import source_rig_paths
-from ...blender.tracks import track_payload_from_fcurves, track_payload_needs_resampling
-from ...core.log import get_logger, log_once
+from ...blender.tracks import track_payload_from_fcurves
+from ...core.log import get_logger
 from ...gltf.anims import animation_channels, anims_document, skin_nodes
 from ...gltf.builder import GLBBuilder
 from ...gltf.extras import animation_extras_for_export
@@ -83,7 +76,6 @@ class SkeletonExportBinding:
     basis_corrections: np.ndarray
     skin_extras: dict
     uses_source_rest_snapshot: bool
-    authored_node_transforms: tuple = ()
 
 
 def _sequence_plain(value):
@@ -367,61 +359,7 @@ def build_skeleton_export_binding(
         ),
         skin_extras=skin_extras,
         uses_source_rest_snapshot=uses_source_rest_snapshot,
-        authored_node_transforms=_authored_node_transforms(
-            source_rest_snapshot, source_names, rest_relative_gltf
-        ),
     )
-
-
-def _authored_node_transforms(snapshot, source_names, rest_relative_gltf) -> tuple:
-    """Retain exact source TRS components when they describe the exported rest matrices"""
-    if (
-        not isinstance(snapshot, dict)
-        or tuple(snapshot.get("boneNames", ())) != source_names
-    ):
-        return ()
-    transforms = snapshot.get("gltfTransforms")
-    if not isinstance(transforms, list) or len(transforms) != len(source_names):
-        return ()
-    result, indices, translations, rotations, scales = [], [], [], [], []
-    for index, value in enumerate(transforms):
-        node = (
-            {
-                key: value[key]
-                for key in ("translation", "rotation", "scale")
-                if key in value
-            }
-            if isinstance(value, dict)
-            else None
-        )
-        if node is not None:
-            try:
-                translation = np.asarray(
-                    node.get("translation", (0, 0, 0)), dtype=np.float64
-                ).reshape(3)
-                rotation = np.asarray(
-                    node.get("rotation", (0, 0, 0, 1)), dtype=np.float64
-                ).reshape(4)
-                scale = np.asarray(
-                    node.get("scale", (1, 1, 1)), dtype=np.float64
-                ).reshape(3)
-            except (TypeError, ValueError):
-                node = None
-            else:
-                indices.append(index)
-                translations.append(translation)
-                rotations.append(rotation)
-                scales.append(scale)
-        result.append(node)
-    if indices:
-        matrices = compose_matrices(translations, rotations, scales)
-        matches = np.all(
-            np.abs(matrices - rest_relative_gltf[indices]) <= 1e-7, axis=(1, 2)
-        )
-        for index, matches_rest in zip(indices, matches):
-            if not matches_rest:
-                result[index] = None
-    return tuple(result)
 
 
 def _action_fcurves(action, armature=None):
@@ -461,6 +399,48 @@ def _source_property_values(binding, joint_index, basis_matrices, path):
     if path == "scale":
         return scales
     raise DirectAnimationExportError(f"Unsupported glTF animation path {path!r}.")
+
+
+# glTF slerps between rotation keys while Blender interpolates each quaternion component; past this angle the
+# export adds the whole frames of that span so the clip plays as Blender shows it.
+_SLERP_TOLERANCE_RADIANS = float(np.radians(0.01))
+
+
+def _slerp_faithful_rotation(binding, joint_index, curve_map, paths, frames, values):
+    """Rotation samples at the keys, plus whole frames where glTF's slerp would stray from the curve"""
+    spans = []
+    for index in range(len(frames) - 1):
+        start, end = float(frames[index]), float(frames[index + 1])
+        inner = np.arange(np.floor(start) + 1.0, np.ceil(end), dtype=np.float64)
+        inner = inner[(inner > start + 1e-6) & (inner < end - 1e-6)]
+        if len(inner):
+            spans.append((index, inner))
+    if not spans:
+        return frames, values
+    candidates = np.concatenate([inner for _index, inner in spans])
+    actual = _source_property_values(
+        binding, joint_index, _basis_at_frames(curve_map, paths, candidates), "rotation"
+    )
+    added, offset = [], 0
+    for index, inner in spans:
+        weights = (inner - frames[index]) / (frames[index + 1] - frames[index])
+        expected = slerp_xyzw(
+            np.repeat(values[index][None, :], len(inner), axis=0),
+            np.repeat(values[index + 1][None, :], len(inner), axis=0),
+            weights,
+        )
+        found = actual[offset : offset + len(inner)]
+        offset += len(inner)
+        dots = np.clip(np.abs(np.sum(found * expected, axis=1)), 0.0, 1.0)
+        if np.any(2.0 * np.arccos(dots) > _SLERP_TOLERANCE_RADIANS):
+            added.append(inner)
+    if not added:
+        return frames, values
+    frames = np.unique(np.concatenate([frames, *added]))
+    values = _source_property_values(
+        binding, joint_index, _basis_at_frames(curve_map, paths, frames), "rotation"
+    )
+    return frames, values
 
 
 def _scale_allows_sparse(binding, joint_index, curves) -> bool:
@@ -643,155 +623,42 @@ def _action_skin_matches_binding(action, binding: SkeletonExportBinding) -> bool
     return _skin_identity_matches(snapshot, binding.skin_extras)
 
 
-def _action_source_channels_match_binding(
-    action, binding: SkeletonExportBinding
-) -> bool:
-    if not _action_skin_matches_binding(action, binding):
-        return False
-    rest = source_rest_relative(action_source_rest(action), binding.source_names)
-    return rest is not None and bool(
-        np.allclose(rest, binding.rest_relative_blender, rtol=0.0, atol=1e-7)
-    )
-
-
-def _action_has_source_pose_payload(action) -> bool:
-    """Distinguish authored transform samples from preserved channel omissions"""
-    return any(
-        not channel.get("omitted", False)
-        for channel in source_channel_index(
-            load_json_snapshot(action, SOURCE_CHANNELS_SNAPSHOT_KEY)
-        ).values()
-    )
-
-
-def _has_unbound_preserved_payload(action) -> bool:
-    if _action_has_source_pose_payload(action):
-        return True
-    extras = load_json_snapshot(action, ANIMATION_EXTRAS_SNAPSHOT_KEY)
-    return bool(extras.get("trackKeys") or extras.get("constTrackKeys"))
-
-
 def _animation_extras(
-    action,
-    armature,
-    binding,
-    export_tracks: bool = True,
-    *,
-    strict_source_binding: bool = False,
+    action, armature, binding, *, frame_start: float, frame_end: float
 ) -> dict:
-    """Prepare and serialize the individual Action properties used by CP77"""
-    source_extras = normalize_animation_extras(
-        load_json_snapshot(action, ANIMATION_EXTRAS_SNAPSHOT_KEY),
-        label=f"Action {action.name!r} source extras",
+    """The clip's extras written from the action alone, from its fields, float-track F-Curves and event list"""
+    ensure_action_defaults(action)
+    track_keys, const_track_keys = track_payload_from_fcurves(
+        action,
+        armature,
+        skin_extras=binding.skin_extras,
+        track_binding=create_track_binding(binding.skin_extras.get("trackNames", ())),
+        prefer_simd=bool(
+            (action.get("optimizationHints") or {}).get("preferSIMD", False)
+        ),
+        frame_start=frame_start,
+        frame_end=frame_end,
         error_type=DirectAnimationExportError,
     )
-    ensure_action_defaults(action)
-
-    try:
-        save_events_to_idproperty(action)
-    except Exception as error:
-        raise DirectAnimationExportError(
-            f"Action {action.name!r} animation events could not be serialized: {error}"
-        ) from error
-
-    # The direct writer controls its extras explicitly, so internal properties
-    # cannot leak into the GLB and do not need to be deleted from the Action.
-    binding_skin_extras = binding.skin_extras
-    source_binding_matches = not strict_source_binding or _action_skin_matches_binding(
-        action, binding
-    )
-    if (
-        strict_source_binding
-        and not source_binding_matches
-        and not export_tracks
-        and (source_extras.get("trackKeys") or source_extras.get("constTrackKeys"))
-    ):
-        raise DirectAnimationExportError(
-            f"Action {action.name!r} cannot preserve float-track source payload "
-            "without a matching source-rig identity snapshot."
-        )
-    source_track_keys = (
-        source_extras.get("trackKeys", action.get("trackKeys", ()))
-        if source_binding_matches
-        else ()
-    )
-    source_const_track_keys = (
-        source_extras.get("constTrackKeys", action.get("constTrackKeys", ()))
-        if source_binding_matches
-        else ()
-    )
-    if export_tracks:
-        track_keys, const_track_keys = track_payload_from_fcurves(
-            action,
-            armature,
-            source_track_keys=source_track_keys,
-            source_const_track_keys=source_const_track_keys,
-            skin_extras=binding_skin_extras,
-            track_binding=create_track_binding(
-                binding_skin_extras.get("trackNames", ())
-            ),
-            prefer_simd=bool(
-                (action.get("optimizationHints") or {}).get("preferSIMD", False)
-            ),
-            duration_seconds=_animation_duration_frames(
-                action, source_extras, float(action.frame_range[0])
-            )
-            / FPS,
-            error_type=DirectAnimationExportError,
-        )
-    else:
-        if source_track_keys and track_payload_needs_resampling(
-            action,
-            source_track_keys=source_track_keys,
-            prefer_simd=bool(
-                (action.get("optimizationHints") or {}).get("preferSIMD", False)
-            ),
-            duration_seconds=_animation_duration_frames(
-                action, source_extras, float(action.frame_range[0])
-            )
-            / FPS,
-            source_extras=source_extras,
-        ):
-            raise DirectAnimationExportError(
-                f"Action {action.name!r} needs a new SIMD float-track grid. "
-                "Import its float tracks and enable float-track synchronization before changing the duration or storage encoding."
-            )
-        # Keep the imported payload intact but do not rebuild it from live float
-        # FCurves. This makes the option non-destructive for untouched clips.
-        track_keys = copy.deepcopy(source_track_keys or [])
-        const_track_keys = copy.deepcopy(source_const_track_keys or [])
-    if "animEvents" in action:
-        event_payload = event_array(
-            action["animEvents"], action.name, DirectAnimationExportError
-        )
-        if source_extras.get("animEvents") is None and not event_payload:
-            event_payload = None
-    else:
-        event_payload = copy.deepcopy(source_extras.get("animEvents", []))
-
-    extras = dict(source_extras)
-    extras.update(
-        {
-            "schema": plain_value(action["schema"]),
-            "animationType": str(action["animationType"]),
-            "rootMotionType": str(action["rootMotionType"]),
-            "frameClamping": bool(action["frameClamping"]),
-            "frameClampingStartFrame": int(action["frameClampingStartFrame"]),
-            "frameClampingEndFrame": int(action["frameClampingEndFrame"]),
-            "numExtraJoints": int(action["numExtraJoints"]),
-            "numExtraTracks": int(action["numExtraTracks"]),
-            "constTrackKeys": list(const_track_keys),
-            "trackKeys": list(track_keys),
-            "fallbackFrameIndices": _direct_integer_array(
-                action["fallbackFrameIndices"],
-                action.name,
-                "fallbackFrameIndices",
-            ),
-            "optimizationHints": plain_value(action["optimizationHints"]),
-            "animEvents": event_payload,
-        }
-    )
-
+    extras = {
+        "schema": plain_value(action["schema"]),
+        "animationType": str(action["animationType"]),
+        "rootMotionType": str(action["rootMotionType"]),
+        "frameClamping": bool(action["frameClamping"]),
+        "frameClampingStartFrame": int(action["frameClampingStartFrame"]),
+        "frameClampingEndFrame": int(action["frameClampingEndFrame"]),
+        "numExtraJoints": int(action["numExtraJoints"]),
+        "numExtraTracks": int(action["numExtraTracks"]),
+        "constTrackKeys": const_track_keys,
+        "trackKeys": track_keys,
+        "fallbackFrameIndices": _direct_integer_array(
+            action["fallbackFrameIndices"],
+            action.name,
+            "fallbackFrameIndices",
+        ),
+        "optimizationHints": plain_value(action["optimizationHints"]),
+        "animEvents": event_payload(action),
+    }
     return animation_extras_for_export(extras)
 
 
@@ -812,44 +679,6 @@ def _validate_binding_counts(action, binding, extras: dict) -> None:
                     f"Action {action.name!r} {label} references track {track_index}, "
                     f"but the rig exposes only {len(track_names)} tracks."
                 )
-
-
-def _unchanged_source_channel(
-    source_channel, curve_map, data_path: str, width: int, *, transform_fingerprint=None
-):
-    if not isinstance(source_channel, dict):
-        return None
-    fingerprint = source_channel.get("curveFingerprint")
-    current_fingerprint = transform_fingerprint or property_curve_fingerprint(
-        curve_map, data_path, width
-    )
-    if not isinstance(fingerprint, str) or fingerprint != current_fingerprint:
-        return None
-    if source_channel.get("omitted") is True:
-        return {"omitted": True}
-    interpolation = str(source_channel.get("interpolation", "")).upper()
-    if interpolation not in {"LINEAR", "STEP"}:
-        return None
-    try:
-        times = np.asarray(source_channel.get("times"), dtype=np.float64).reshape(-1)
-        values = np.asarray(source_channel.get("values"), dtype=np.float64).reshape(
-            len(times), width
-        )
-    except (TypeError, ValueError):
-        return None
-    if (
-        not len(times)
-        or not np.all(np.isfinite(times))
-        or not np.all(np.isfinite(values))
-    ):
-        return None
-    if times[0] < 0.0 or np.any(np.diff(times) <= 0.0):
-        return None
-    return {
-        "interpolation": interpolation,
-        "times": times,
-        "values": values,
-    }
 
 
 def _target_pose_paths(armature, target_names) -> set[str]:
@@ -885,18 +714,14 @@ def _action_pose_curve_paths(action, armature=None) -> set[str]:
 
 def _action_has_pose_payload(action, armature, target_names) -> bool:
     target_paths = _target_pose_paths(armature, target_names)
-    if _action_pose_curve_paths(action, armature) & target_paths:
-        return True
-    return _action_has_source_pose_payload(action)
+    return bool(_action_pose_curve_paths(action, armature) & target_paths)
 
 
 def _action_has_cp77_payload(action, target_paths: set[str], armature=None) -> bool:
     for curve in _action_fcurves(action, armature):
         if curve.data_path in target_paths:
             return True
-    if any(key in action for key in ACTION_FIELDS):
-        return True
-    return bool(action.get(ANIMATION_EXTRAS_SNAPSHOT_KEY))
+    return any(key in action for key in ACTION_FIELDS)
 
 
 def _bindings_match(left, right) -> bool:
@@ -933,12 +758,6 @@ def _binding_for_action(armature, action, session):
                 raise DirectAnimationExportError(
                     f"Action {action.name!r} cannot be uniquely bound to the selected source rig."
                 )
-        if not action_skin and _has_unbound_preserved_payload(action):
-            raise DirectAnimationExportError(
-                f"Action {action.name!r} contains preserved source animation data but "
-                "has no source-rig identity snapshot. Re-import the animation before "
-                "exporting it from a merged MetaRig."
-            )
         if not action_skin:
             target_paths = _target_pose_paths(armature, binding.target_names)
             pose_curve_paths = _action_pose_curve_paths(action, armature)
@@ -1047,68 +866,44 @@ def compatible_actions_for_export(armature, *, source_rig_path: str = ""):
     )
 
 
-def _animation_duration_frames(action, extras: dict, action_start: float) -> float:
-    duration = max(0.0, track_payload_duration(extras) * FPS)
-    imported_duration_seconds = action.get("cp77_direct_anim_duration_seconds")
-    if imported_duration_seconds is not None:
-        try:
-            duration = max(duration, float(imported_duration_seconds) * FPS)
-        except (TypeError, ValueError):
-            _LOG.warning(
-                "Action %s has an unreadable cp77_direct_anim_duration_seconds %r",
-                action.name,
-                imported_duration_seconds,
-                exc_info=True,
-            )
-
-    try:
-        frame_end = float(action.frame_range[1])
-    except (AttributeError, TypeError, ValueError) as error:
-        log_once(
-            _LOG,
-            "DEBUG",
-            ("_animation_duration_frames", type(error).__name__),
-            "animation duration frames: fell back after %s",
-            error,
-            exc_info=True,
-        )
-        frame_end = action_start
-    frame_duration = frame_end - action_start
-    frame_precision = 2.0 * max(
-        abs(float(np.spacing(np.float32(duration)))),
-        abs(float(np.spacing(np.float32(frame_end)))),
-        abs(float(np.spacing(np.float32(action_start)))),
-    )
-    if frame_duration > duration + frame_precision:
-        duration = frame_duration
-
-    if imported_duration_seconds is None:
-        imported_frame_count = action.get("cp77_direct_anim_frame_count")
-        if imported_frame_count is not None:
-            try:
-                duration = max(duration, float(imported_frame_count) - 1.0)
-            except (TypeError, ValueError):
-                _LOG.warning(
-                    "Action %s has an unreadable cp77_direct_anim_frame_count %r",
-                    action.name,
-                    imported_frame_count,
-                    exc_info=True,
-                )
-
-    return duration
+def _frame_range_mismatch(action, armature):
+    """ "cut" when keys run past the Manual Frame Range's end, "held" when it ends after the last key"""
+    if not action.use_frame_range:
+        return None
+    ends = [
+        float(curve_key_frames(curve).max())
+        for curve in _action_fcurves(action, armature)
+        if len(curve.keyframe_points)
+    ]
+    if not ends:
+        return None
+    last = max(ends)
+    if last > float(action.frame_end) + 1e-4:
+        return "cut"
+    if last < float(action.frame_end) - 1e-4:
+        return "held"
+    return None
 
 
-def _validate_track_times(action, extras: dict, duration_frames: float) -> None:
-    duration_seconds = max(0.0, float(duration_frames) / FPS)
-    tolerance = max(1e-6, duration_seconds * 1e-6)
-    for label in ("trackKeys", "constTrackKeys"):
-        for index, entry in enumerate(extras.get(label, ()) or ()):
-            time_value = float(entry.get("time", 0.0))
-            if time_value > duration_seconds + tolerance:
-                raise DirectAnimationExportError(
-                    f"Action {action.name!r} {label}[{index}] occurs at {time_value:.9g}s, "
-                    f"after the animation duration {duration_seconds:.9g}s."
-                )
+def _frames_in_range(frames, frame_start: float, frame_end: float) -> np.ndarray:
+    """Sample frames inside the clip, with its first and last frame where keys run past either end"""
+    frames = np.asarray(frames, dtype=np.float64)
+    inside = frames[(frames >= frame_start - 1e-6) & (frames <= frame_end + 1e-6)]
+    edges = []
+    if not len(frames) or frames[0] < frame_start - 1e-6 or not len(inside):
+        edges.append(frame_start)
+    if len(frames) and frames[-1] > frame_end + 1e-6:
+        edges.append(frame_end)
+    return np.unique(np.concatenate((inside, edges)))
+
+
+def _moves(payload) -> bool:
+    values = np.asarray(payload["values"], dtype=np.float64)
+    if len(values) < 2:
+        return False
+    if payload["path"] == "rotation":
+        return not _values_are_default(values, values[0], quaternion=True)
+    return not _values_are_default(values, values[0])
 
 
 def _append_duration_hold(
@@ -1167,33 +962,22 @@ def build_animation_document(
     armature,
     binding,
     builder,
-    export_tracks: bool,
     *,
-    strict_source_binding: bool = False,
     root_motion: str = "CLIP",
+    notes: dict | None = None,
 ):
+    try:
+        action_start, frame_end = action_frame_range(action)
+    except ValueError as error:
+        raise DirectAnimationExportError(f"Action {action.name!r}: {error}") from error
     extras = _animation_extras(
-        action,
-        armature,
-        binding,
-        export_tracks,
-        strict_source_binding=strict_source_binding,
+        action, armature, binding, frame_start=action_start, frame_end=frame_end
     )
     curve_map = action_curve_map(
         action, armature, error_type=DirectAnimationExportError
     )
-    source_channels = source_channel_index(
-        load_json_snapshot(action, SOURCE_CHANNELS_SNAPSHOT_KEY)
-        if (
-            not strict_source_binding
-            or _action_source_channels_match_binding(action, binding)
-        )
-        else {}
-    )
     _validate_binding_counts(action, binding, extras)
-    action_start = float(action.frame_range[0])
-    duration_frames = _animation_duration_frames(action, extras, action_start)
-    _validate_track_times(action, extras, duration_frames)
+    duration_frames = frame_end - action_start
     channel_payloads: list[dict] = []
     rest_holds: list[dict] = []
 
@@ -1211,9 +995,6 @@ def build_animation_document(
         coupled_pivot = bool(
             np.any(np.abs(binding.basis_corrections[joint_index, :3, 3]) > 1e-8)
         )
-        transform_fingerprint = (
-            transform_curve_fingerprint(curve_map, paths) if coupled_pivot else None
-        )
         property_specs = (
             ("translation", "location", 3),
             ("rotation", "rotation_quaternion", 4),
@@ -1228,23 +1009,6 @@ def build_animation_document(
             "scale": rest_scale[0],
         }
         for gltf_path, blender_property, width in property_specs:
-            source_payload = _unchanged_source_channel(
-                source_channels.get((joint_index, gltf_path)),
-                curve_map,
-                paths[blender_property],
-                width,
-                transform_fingerprint=transform_fingerprint,
-            )
-            if source_payload is not None:
-                if not source_payload.get("omitted"):
-                    channel_payloads.append(
-                        {
-                            "joint_index": joint_index,
-                            "path": gltf_path,
-                            **source_payload,
-                        }
-                    )
-                continue
             curves = [
                 curve_map[(paths[blender_property], component)]
                 for component in range(width)
@@ -1260,27 +1024,30 @@ def build_animation_document(
                 curves,
                 action,
                 force_dense=(
-                    gltf_path == "rotation"
-                    or (coupled_pivot and gltf_path == "translation")
+                    (coupled_pivot and gltf_path == "translation")
                     or (
                         gltf_path == "scale"
                         and not _scale_allows_sparse(binding, joint_index, curves)
                     )
                 ),
                 frame_start=action_start,
-                frame_end=action_start + duration_frames,
+                frame_end=frame_end,
             )
             values = None
             if sampling is not None:
                 frames, interpolation = sampling
+                frames = _frames_in_range(frames, action_start, frame_end)
                 basis = _basis_at_frames(curve_map, paths, frames)
                 values = _source_property_values(binding, joint_index, basis, gltf_path)
+                if gltf_path == "rotation" and interpolation == "LINEAR":
+                    frames, values = _slerp_faithful_rotation(
+                        binding, joint_index, curve_map, paths, frames, values
+                    )
             if values is None or _values_are_default(
                 values,
                 rest[gltf_path],
                 quaternion=(gltf_path == "rotation"),
             ):
-
                 if gltf_path != "scale":
                     rest_holds.append(
                         {
@@ -1311,14 +1078,21 @@ def build_animation_document(
                 }
             )
 
+    root_channels = [
+        payload
+        for payload in channel_payloads
+        if payload["joint_index"] == 0
+        and payload["path"] in {"translation", "rotation"}
+    ]
     try:
+        # A clip's own root-motion type needs root keys; asking to export root motion needs a Root that moves.
         extras["rootMotionType"] = root_motion_type_for_export(
             extras["rootMotionType"],
             root_motion,
-            has_root_transforms=any(
-                payload["joint_index"] == 0
-                and payload["path"] in {"translation", "rotation"}
-                for payload in channel_payloads
+            has_root_transforms=(
+                any(_moves(payload) for payload in root_channels)
+                if root_motion == "EXPORT"
+                else bool(root_channels)
             ),
         )
         if extras["rootMotionType"] not in {"Unknown", "None"}:
@@ -1340,6 +1114,13 @@ def build_animation_document(
                     payload["interpolation"] = "LINEAR"
     except ValueError as error:
         raise DirectAnimationExportError(f"Action {action.name!r}: {error}") from error
+    # The game skins from the bones under Root, so Root's own keys show only as root motion.
+    if (
+        notes is not None
+        and extras["rootMotionType"] in {"Unknown", "None"}
+        and any(_moves(payload) for payload in root_channels)
+    ):
+        notes.setdefault("hidden_root", []).append(action.name)
     _append_duration_hold(channel_payloads, binding, duration_frames)
     keyed = {(payload["joint_index"], payload["path"]) for payload in channel_payloads}
     channel_payloads.extend(
@@ -1358,7 +1139,6 @@ def build_animation_document(
 def build_direct_animation_glb(
     armature,
     *,
-    export_tracks: bool = True,
     active_action_only: bool = False,
     selected_action_names=None,
     source_rig_path: str = "",
@@ -1409,17 +1189,16 @@ def build_direct_animation_glb(
         np.linalg.inv(binding.rest_global_gltf),
         binding.skin_extras,
         builder,
-        authored_transforms=binding.authored_node_transforms,
     )
+    notes: dict = {}
     animations = [
         build_animation_document(
             action,
             armature,
             binding,
             builder,
-            export_tracks,
-            strict_source_binding=bool(source_rig_path),
             root_motion=root_motion,
+            notes=notes,
         )
         for action in actions
     ]
@@ -1436,6 +1215,18 @@ def build_direct_animation_glb(
             "binary_bytes": len(builder.binary),
             "source_rest_snapshot": bool(binding.uses_source_rest_snapshot),
             "source_rig_path": str(source_rig_path or ""),
+            "frame_range_mismatches": [
+                (action.name, mismatch)
+                for action in actions
+                if (mismatch := _frame_range_mismatch(action, armature))
+            ],
+            "hidden_root": notes.get("hidden_root", []),
+            "cleared_events": [
+                action.name
+                for action in actions
+                if action.get("cp77_imported_event_count", 0)
+                and not len(action.cp77_anim_events)
+            ],
             "root_motion": root_motion,
             "root_motion_types": {
                 motion_type: sum(

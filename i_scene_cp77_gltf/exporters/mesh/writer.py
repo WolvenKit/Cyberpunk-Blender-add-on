@@ -79,5 +79,7 @@ def mesh_glb_payload(objects, **options) -> tuple[bytes, dict]:
 
 def _validated_document(objects, **options):
     document, binary, summary = build_direct_mesh_glb(objects, **options)
-    summary["document_validation"] = validate_direct_mesh_document(document, binary)
+    summary["document_validation"] = validate_direct_mesh_document(
+        document, binary, labels=[obj.name for obj in objects if obj.type == "MESH"]
+    )
     return document, binary, summary

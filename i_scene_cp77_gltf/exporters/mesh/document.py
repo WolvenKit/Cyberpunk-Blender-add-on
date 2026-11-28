@@ -12,26 +12,21 @@ import numpy as np
 from ...animation.domain.rig.naming import merged_bone_name
 from ...bartmoss.arrays import float32_bit_keys, stable_unique_integer_rows
 from ...bartmoss.geometry import transform_normalized_direction_deltas
-from ...bartmoss.hierarchy import local_matrices_to_model
 from ...bartmoss.matrix import as_matrix_4x4, matrix_is_identity
+from ...bartmoss.tangent_frame import group_means
 from ...bartmoss.weights import normalization_divisors
+from ...blender.armature_bones import bind_matrix, mesh_bind_corrections
 from ...blender.custom_normals import normals_kept, set_custom_normals_at
 from ...blender.mesh import (
-    MESH_SOURCE_REST_SNAPSHOT_KEY,
-    SOURCE_GEOMETRY_SIGNATURE_KEY,
-    SOURCE_NORMAL_ATTRIBUTE,
-    SOURCE_SHADING_SIGNATURE_KEY,
     SOURCE_SKIN_BINDING_KEY,
     SOURCE_SKIN_EXTRAS_KEY,
-    SOURCE_TANGENT_ATTRIBUTE,
-    SOURCE_TANGENT_FRAME_SIGNATURE_KEY,
-    SOURCE_TANGENT_SIGN_ATTRIBUTE,
+    engine_corner_frame,
     export_material_names,
-    geometry_and_tangent_frame_signatures,
+    geometry_signature,
     is_preview_only_modifier,
-    shading_signature,
     source_vertex_indices,
 )
+from ...blender.mesh_appearances import mesh_collection
 from ...blender.mesh_validation import (
     VERT_LIMIT,
     loop_vertex_indices,
@@ -41,9 +36,6 @@ from ...blender.morphs import (
     evaluated_morph_frame,
     mesh_corner_frame,
     morph_shading_from_mesh,
-    source_morph_positions,
-    source_morph_shading,
-    source_position_only_morphs,
 )
 from ...core.log import get_logger, log_once
 from ...gltf.accessors import UNSIGNED_BYTE, UNSIGNED_INT, UNSIGNED_SHORT
@@ -56,6 +48,7 @@ from ...gltf.garment_support import (
     GARMENT_WEIGHT_ATTRIBUTE,
     canonical_garment_attribute,
     is_garment_attribute,
+    is_garment_support_morph,
 )
 from ...gltf.mesh_contract import (
     COLOR_ATTRIBUTES,
@@ -68,8 +61,7 @@ from ...gltf.mesh_contract import (
 )
 from ...gltf.nodes import node_transforms
 from ...gltf.provenance import DIRECT_MESH_GENERATOR
-from ...gltf.submesh import lod_from_name, submesh_name
-from ...redSpace.contracts import SOURCE_REST_SPACE_CONTRACT
+from ...gltf.submesh import is_doubled, lod_from_name, submesh_name
 from ...redSpace.tangent import convert_wolvenkit_tangent_sign
 from ...redSpace.transforms import (
     blender_relative_to_gltf,
@@ -143,23 +135,6 @@ def _triangle_loops(mesh) -> np.ndarray:
     return loops.reshape(-1, 3)
 
 
-def _mesh_normals(mesh):
-    """Read point normals when shared by all corners, else corner normals"""
-    if getattr(mesh, "normals_domain", "CORNER") == "POINT":
-        values = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-        mesh.vertex_normals.foreach_get("vector", values)
-        return values.reshape(-1, 3), True
-
-    corner_normals = getattr(mesh, "corner_normals", None)
-    # Mesh.corner_normals is documented as possibly empty; foreach_get against an empty
-    # collection would leave the buffer uninitialised rather than fail.
-    if corner_normals is None or len(corner_normals) != len(mesh.loops):
-        return None, False
-    values = np.empty(len(mesh.loops) * 3, dtype=np.float32)
-    corner_normals.foreach_get("vector", values)
-    return values.reshape(-1, 3), False
-
-
 def _has_ngons(mesh):
     sizes = np.empty(len(mesh.polygons), dtype=np.int32)
     mesh.polygons.foreach_get("loop_total", sizes)
@@ -180,58 +155,6 @@ def _triangulate_ngons(mesh):
             bm.to_mesh(mesh)
         finally:
             bm.free()
-
-
-def _fill_missing_tangents(tangents, signs, normals, label):
-    """The corners MikkTSpace gave no tangent, where faces or UVs have no area, given one perpendicular to their normal"""
-    if tangents is None or normals is None:
-        return tangents, signs
-    missing = np.einsum("ij,ij->i", tangents, tangents) <= 1e-12
-    if not np.any(missing):
-        return tangents, signs
-    tangents, signs = tangents.copy(), signs.copy()
-    normal = normals[missing].astype(np.float64)
-    axis = np.zeros_like(normal)
-    axis[:, 0] = 1.0
-    axis[np.abs(normal[:, 0]) > 0.9] = (0.0, 1.0, 0.0)
-    fallback = np.cross(normal, axis)
-    fallback /= np.maximum(np.linalg.norm(fallback, axis=1, keepdims=True), 1e-12)
-    tangents[missing] = fallback
-    signs[missing] = 1.0
-    _LOG.warning(
-        "%r: %d corners on faces or UVs without area have no tangent; they export one along the surface, "
-        "so normal maps may shade them differently",
-        label,
-        int(np.count_nonzero(missing)),
-    )
-    return tangents, signs
-
-
-def _corner_tangents(mesh, uv_name: str | None):
-    """Return mikktspace loop tangents and bitangent signs, or None when unavailable"""
-    if not uv_name or not hasattr(mesh, "calc_tangents"):
-        return None, None
-    try:
-        mesh.calc_tangents(uvmap=uv_name)
-    except (RuntimeError, TypeError) as error:
-        _LOG.warning(
-            "Tangents unavailable for %r; exporting without authored tangents: %s",
-            mesh.name,
-            error,
-            exc_info=True,
-        )
-        return None, None
-    try:
-        loop_count = len(mesh.loops)
-        tangents = np.empty(loop_count * 3, dtype=np.float32)
-        signs = np.empty(loop_count, dtype=np.float32)
-        mesh.loops.foreach_get("tangent", tangents)
-        mesh.loops.foreach_get("bitangent_sign", signs)
-        return tangents.reshape(-1, 3), signs
-    finally:
-        free_tangents = getattr(mesh, "free_tangents", None)
-        if free_tangents is not None:
-            free_tangents()
 
 
 def _uv_loop_layers(mesh) -> list[tuple[int, str, np.ndarray]]:
@@ -257,8 +180,8 @@ def _uv_loop_layers(mesh) -> list[tuple[int, str, np.ndarray]]:
     return layers
 
 
-def _color_loop_values(attribute, loop_vertices) -> np.ndarray:
-    """Read a colour attribute onto the loop domain as linear-or-raw float RGBA"""
+def _color_loop_values(attribute, loop_vertices, label) -> np.ndarray:
+    """Read a colour attribute onto the loop domain as linear-or-raw float RGBA, held to the 0-1 a mesh stores"""
     is_byte = attribute.data_type == "BYTE_COLOR"
     # BYTE_COLOR stores sRGB-encoded bytes; reading color_srgb keeps the stored byte
     # values intact so the normalized u8 accessor round-trips them exactly.
@@ -268,12 +191,21 @@ def _color_loop_values(attribute, loop_vertices) -> np.ndarray:
     attribute.data.foreach_get(field_name, values)
     values = values.reshape(-1, 4)
     if attribute.domain == "POINT":
-        return np.ascontiguousarray(values[loop_vertices])
-    if attribute.domain != "CORNER":
+        values = values[loop_vertices]
+    elif attribute.domain != "CORNER":
         raise DirectMeshExportError(
-            f"Colour attribute {attribute.name!r} uses unsupported domain {attribute.domain!r}."
+            f"{label!r}: colour attribute {attribute.name!r} uses unsupported domain {attribute.domain!r}."
         )
-    return np.ascontiguousarray(values)
+    # Modifiers such as Bevel interpolate a little past 1.0.
+    outside = np.count_nonzero((values < -1e-4) | (values > 1.0 + 1e-4))
+    if outside:
+        _LOG.warning(
+            "%r: colour attribute %r has %d values outside 0-1, exported clamped",
+            label,
+            attribute.name,
+            int(outside),
+        )
+    return np.ascontiguousarray(np.clip(values, 0.0, 1.0))
 
 
 def _split_color_attributes(mesh, object_name):
@@ -324,11 +256,7 @@ def _export_shape_keys(obj, *, export_garment_morph):
     return [
         (index, block)
         for index, block in enumerate(shape_keys.key_blocks)
-        if index
-        and (
-            export_garment_morph
-            or block.name.casefold() != GARMENT_SUPPORT_MORPH.casefold()
-        )
+        if index and (export_garment_morph or not is_garment_support_morph(block.name))
     ]
 
 
@@ -403,11 +331,12 @@ def _has_applicable_modifiers(obj) -> bool:
 
 
 def _position_only_morphs(obj) -> set[str]:
-    """GarmentSupport keys imported without shading deltas"""
+    """The shape keys that export positions only"""
+    keys = getattr(obj.data, "shape_keys", None)
+    if keys is None:
+        return set()
     return {
-        name
-        for name in source_position_only_morphs(obj)
-        if name == GARMENT_SUPPORT_MORPH
+        block.name for block in keys.key_blocks if is_garment_support_morph(block.name)
     }
 
 
@@ -427,12 +356,8 @@ def _morph_deltas_from_shape_keys(
             f"against {vertex_count} vertices."
         )
 
-    preserved = source_morph_positions(obj)
     targets = []
     for _, block in blocks:
-        if block.name in preserved:
-            targets.append((block.name, preserved[block.name]))
-            continue
         values = np.empty(len(block.data) * 3, dtype=np.float32)
         block.data.foreach_get("co", values)
         targets.append((block.name, values.reshape(-1, 3) - base))
@@ -460,74 +385,26 @@ def _morph_deltas_through_modifiers(
     basis_key_normals = np.asarray(
         key_blocks[0].normals_split_get(), dtype=np.float32
     ).reshape(-1, 3)
-    raw_loops = loop_vertex_indices(obj.data)
-    raw_geometry_signature, raw_frame_signature = geometry_and_tangent_frame_signatures(
-        obj.data, uv_name=uv_name
-    )
-    source_frame_valid = (
-        str(obj.data.get(SOURCE_GEOMETRY_SIGNATURE_KEY, "")) == raw_geometry_signature
-        and str(obj.data.get(SOURCE_TANGENT_FRAME_SIGNATURE_KEY, ""))
-        == raw_frame_signature
-        and str(obj.data.get(SOURCE_SHADING_SIGNATURE_KEY, ""))
-        == shading_signature(obj.data)
-    )
-    preserved = source_morph_shading(obj, raw_loops) if source_frame_valid else {}
     position_only = _position_only_morphs(obj)
-    native_normals, native_tangents = {}, {}
-    basis_unchanged = False
-    if preserved:
-        raw_targets = [
-            target
-            for target in _morph_deltas_from_shape_keys(
-                obj, len(obj.data.vertices), export_garment_morph=export_garment_morph
-            )
-            if target[0] not in position_only
-        ]
-        raw_normal_deltas, raw_tangent_deltas = morph_shading_from_mesh(
-            obj.data, raw_targets, uv_name
-        )
-        native_normals, native_tangents = (
-            dict(raw_normal_deltas),
-            dict(raw_tangent_deltas),
-        )
-        raw_normals, raw_tangents, raw_signs = mesh_corner_frame(obj.data, uv_name)
-        raw_totals = np.empty(len(obj.data.polygons), dtype=np.int32)
-        obj.data.polygons.foreach_get("loop_total", raw_totals)
-        basis_unchanged = (
-            base_positions.shape == (len(obj.data.vertices), 3)
-            and np.array_equal(base_loops, raw_loops)
-            and np.array_equal(base_totals, raw_totals)
-            and np.allclose(base_positions, basis.reshape(-1, 3), rtol=0, atol=2e-6)
-            and np.allclose(base_normals, raw_normals, rtol=0, atol=2e-6)
-            and np.allclose(base_tangents, raw_tangents, rtol=0, atol=2e-6)
-            and np.array_equal(base_signs, raw_signs)
-        )
     previous_only, previous_active = obj.show_only_shape_key, obj.active_shape_key_index
     positions, normals, tangents = [], [], []
     try:
         obj.show_only_shape_key = True
         for index, block in blocks:
             block.data.foreach_get("co", scratch)
-            channels = preserved.get(block.name, {})
-            independent_shading = any(
-                not np.allclose(values, native[block.name], rtol=0, atol=2e-6)
-                for semantic, native in (
-                    ("normal", native_normals),
-                    ("tangent", native_tangents),
+            if block.name in position_only and len(block.data) == len(base_positions):
+                # GarmentSupport keeps its own offset from the Basis through deforming modifiers.
+                position_delta = (scratch - basis).reshape(-1, 3)
+                normal_delta, tangent_delta = (
+                    np.zeros_like(base_normals),
+                    np.zeros_like(base_tangents),
                 )
-                if (values := channels.get(semantic)) is not None
-            )
-            if independent_shading and not basis_unchanged:
-                raise DirectMeshExportError(
-                    f"Shape key {block.name!r} on {obj.name!r} has authored morph shading that cannot be preserved through this modifier stack. Export without modifiers or rebuild the shape's shading explicitly."
-                )
-            if np.array_equal(scratch, basis):
+            elif np.array_equal(scratch, basis):
                 position_delta = np.zeros_like(base_positions)
                 normal_delta, tangent_delta = (
                     np.zeros_like(base_normals),
                     np.zeros_like(base_tangents),
                 )
-                unchanged = basis_unchanged
             else:
                 obj.active_shape_key_index = index
                 shaded = block.name not in position_only
@@ -574,31 +451,6 @@ def _morph_deltas_through_modifiers(
                     target_normals - base_normals,
                     target_tangents - base_tangents,
                 )
-                unchanged = (
-                    shaded
-                    and basis_unchanged
-                    and (
-                        np.allclose(
-                            target_positions, scratch.reshape(-1, 3), rtol=0, atol=2e-6
-                        )
-                        and np.allclose(
-                            normal_delta, native_normals[block.name], rtol=0, atol=2e-6
-                        )
-                        and np.allclose(
-                            tangent_delta,
-                            native_tangents[block.name],
-                            rtol=0,
-                            atol=2e-6,
-                        )
-                    )
-                )
-            if independent_shading and not unchanged:
-                raise DirectMeshExportError(
-                    f"Shape key {block.name!r} on {obj.name!r} has authored morph shading changed by its modifier stack. Export without modifiers or rebuild the shape's shading explicitly."
-                )
-            if unchanged and channels:
-                normal_delta = channels.get("normal", normal_delta)
-                tangent_delta = channels.get("tangent", tangent_delta)
             positions.append((block.name, position_delta))
             if block.name not in position_only:
                 normals.append((block.name, normal_delta))
@@ -824,24 +676,6 @@ def _armature_of(obj):
     return None
 
 
-def _snapshot_source_bone_names(armature) -> tuple[str, ...]:
-    """Read the source joint order the direct mesh importer stored on the armature"""
-    raw = armature.get(MESH_SOURCE_REST_SNAPSHOT_KEY)
-    if not raw:
-        return ()
-    try:
-        payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except (TypeError, ValueError):
-        _LOG.warning(
-            "%s: source rest snapshot is unreadable; falling back to the bone hierarchy.",
-            armature.name,
-            exc_info=True,
-        )
-        return ()
-    names = payload.get("boneNames") or ()
-    return tuple(str(name) for name in names)
-
-
 def _resolve_target_bone_name(armature, source_name):
     """Resolve a source joint name onto a bone in this armature"""
     bones = armature.data.bones
@@ -865,69 +699,11 @@ def _imported_joint_lists(armature, mesh_objects):
                 parents = tuple(int(value) for value in parents)
             if (names, parents) not in lists:
                 lists.append((names, parents))
-    if not lists:
-        names = _snapshot_source_bone_names(armature)
-        if names:
-            lists.append((names, None))
     return lists
 
 
-def _topological_order(parents):
-    """Indices of a joint list with every parent ahead of its children"""
-    order, placed = [], set()
-
-    def place(index, path=()):
-        if index in placed or index in path:
-            return
-        parent = parents[index]
-        if 0 <= parent < len(parents):
-            place(parent, (*path, index))
-        placed.add(index)
-        order.append(index)
-
-    for index in range(len(parents)):
-        place(index)
-    return order
-
-
-def _imported_rest_matrices(armature, mesh_objects, joint_lists):
-    """Each imported joint's source rests and its bones' rests at import, as Blender model matrices, by joint name"""
-    snapshots = []
-    for owner in (*mesh_objects, armature):
-        snapshot = _json_property(owner, MESH_SOURCE_REST_SNAPSHOT_KEY, None)
-        if isinstance(snapshot, dict) and snapshot not in snapshots:
-            snapshots.append(snapshot)
-    parents_by_names = {names: parents for names, parents in joint_lists if parents}
-    rests = {}
-    for snapshot in snapshots:
-        if (
-            snapshot.get("version") != 2
-            or snapshot.get("space") != SOURCE_REST_SPACE_CONTRACT
-        ):
-            continue
-        names = tuple(str(name) for name in snapshot.get("boneNames", ()))
-        count = len(names)
-        try:
-            parents = tuple(int(value) for value in snapshot["boneParentIndexes"])
-        except (KeyError, TypeError, ValueError):
-            parents = parents_by_names.get(names)
-        if parents is None or len(parents) != count:
-            continue
-        try:
-            relative = np.asarray(snapshot["matrices"], dtype=np.float64).reshape(
-                count, 4, 4
-            )
-            targets = np.asarray(snapshot["targetMatrices"], dtype=np.float64).reshape(
-                count, 4, 4
-            )
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not (np.all(np.isfinite(relative)) and np.all(np.isfinite(targets))):
-            continue
-        rest = local_matrices_to_model(relative, parents, _topological_order(parents))
-        for name, source, target in zip(names, rest, targets):
-            rests.setdefault(name, []).append((source, target))
-    return rests
+# A mesh's bone indices are 8-bit.
+_MESH_BONE_LIMIT = 256
 
 
 def _joint_order(armature, joint_names, joint_lists):
@@ -968,12 +744,7 @@ def _joint_order(armature, joint_names, joint_lists):
 
     for name in initial:
         place(name)
-    index_of = {name: index for index, name in enumerate(order)}
-    parents = tuple(
-        -1 if kept_parent(name) is None else index_of[kept_parent(name)]
-        for name in order
-    )
-    return order, parents
+    return order
 
 
 def _joint_skin_extras(mesh_objects, bone_names, parent_indices):
@@ -990,8 +761,10 @@ def _joint_skin_extras(mesh_objects, bone_names, parent_indices):
     return None
 
 
-def build_mesh_skeleton_binding(armature, mesh_objects) -> SkeletonWriteBinding | None:
-    """The glTF skin of the armature bones the meshes carry weight on, in their imported order, or None"""
+def build_mesh_skeleton_binding(
+    armature, mesh_objects, bind_space=None, collection=None
+) -> SkeletonWriteBinding | None:
+    """The glTF skin of the armature bones the meshes carry weight on, in their imported order, or None, with binds in bind_space (by default the armature's frame)"""
     if armature is None or getattr(armature, "type", None) != "ARMATURE":
         raise DirectMeshExportError("Skinned mesh export requires an armature object.")
 
@@ -1010,27 +783,35 @@ def build_mesh_skeleton_binding(armature, mesh_objects) -> SkeletonWriteBinding 
         return None
 
     joint_lists = _imported_joint_lists(armature, mesh_objects)
-    order, parent_indices = _joint_order(armature, joint_names, joint_lists)
-    bone_names = tuple(joint_names[name] for name in order)
-
-    rests = _imported_rest_matrices(armature, mesh_objects, joint_lists)
-    globals_blender = []
-    for name in order:
-        current = as_matrix_4x4(armature.data.bones[name].matrix_local)
-        # Meshes moved onto another armature carry rests of their own rig; only a rest whose bone is unchanged applies.
-        globals_blender.append(
-            next(
-                (
-                    source
-                    for source, target in rests.get(joint_names[name], ())
-                    if np.allclose(current, target, rtol=0.0, atol=1.0e-7)
-                ),
-                current,
-            )
+    order = _joint_order(armature, joint_names, joint_lists)
+    if len(order) > _MESH_BONE_LIMIT:
+        raise DirectMeshExportError(
+            f"These meshes carry weight on {len(order)} bones; a mesh holds at most {_MESH_BONE_LIMIT}. Remove the "
+            f"weights of {len(order) - _MESH_BONE_LIMIT} bones or export the meshes apart."
         )
-    globals_gltf = blender_relative_to_gltf(
-        np.asarray(globals_blender, dtype=np.float64), is_root=True
+    bone_names = tuple(joint_names[name] for name in order)
+    # The skin is flat, every joint holding its own bind, as WolvenKit writes it: WolvenKit gives a bone the .mesh
+    # lacks the matrix of its joint's own transform, so a joint under another would land at the wrong bind.
+    parent_indices = tuple(-1 for _ in order)
+
+    # A mesh skinned to a shared rig writes the binds it was skinned with, kept as corrections to the bones' rest on its
+    # mesh collection: the one the caller names, else each object's.
+    holders = (
+        (collection,)
+        if collection is not None
+        else tuple(mesh_collection(obj) for obj in mesh_objects)
     )
+    corrections = {}
+    for holder in holders:
+        for name, correction in mesh_bind_corrections(holder).items():
+            corrections.setdefault(name, correction)
+    binds = np.asarray(
+        [bind_matrix(armature.data.bones[name], corrections.get(name)) for name in order],
+        dtype=np.float64,
+    )
+    if bind_space is not None:
+        binds = np.linalg.inv(as_matrix_4x4(bind_space)) @ binds
+    globals_gltf = blender_relative_to_gltf(binds, is_root=True)
 
     try:
         inverse_bind = np.linalg.inv(globals_gltf)
@@ -1040,9 +821,6 @@ def build_mesh_skeleton_binding(armature, mesh_objects) -> SkeletonWriteBinding 
         ) from error
 
     node_local = globals_gltf.copy()
-    parents = np.asarray(parent_indices, dtype=np.intp)
-    children = np.flatnonzero(parents >= 0)
-    node_local[children] = inverse_bind[parents[children]] @ globals_gltf[children]
 
     index_of = {name: index for index, name in enumerate(order)}
     return SkeletonWriteBinding(
@@ -1126,32 +904,6 @@ def _json_property(idblock, key, default=None):
         return default
 
 
-def _point_vector_attribute(mesh, name):
-    attribute = mesh.attributes.get(name)
-    if (
-        attribute is None
-        or attribute.domain != "POINT"
-        or attribute.data_type != "FLOAT_VECTOR"
-    ):
-        return None
-    values = np.empty((len(attribute.data), 3), dtype=np.float32)
-    attribute.data.foreach_get("vector", values.reshape(-1))
-    return values
-
-
-def _point_float_attribute(mesh, name):
-    attribute = mesh.attributes.get(name)
-    if (
-        attribute is None
-        or attribute.domain != "POINT"
-        or attribute.data_type != "FLOAT"
-    ):
-        return None
-    values = np.empty(len(attribute.data), dtype=np.float32)
-    attribute.data.foreach_get("value", values)
-    return values
-
-
 def build_export_submesh(
     obj,
     binding: SkeletonWriteBinding | None,
@@ -1163,8 +915,9 @@ def build_export_submesh(
     export_garment_morph: bool = True,
     export_garment_attributes: bool = True,
     ensure_garment_attributes: bool = False,
+    origin=None,
 ) -> ExportSubmesh:
-    """Expand one Blender mesh object into per-vertex glTF attribute blocks"""
+    """Expand one Blender mesh object into per-vertex glTF attribute blocks, placed relative to origin if given, else to its armature or the world"""
     if obj.type != "MESH":
         raise DirectMeshExportError(f"{obj.name!r} is not a mesh object.")
 
@@ -1191,85 +944,24 @@ def build_export_submesh(
         )
         standard_colors, custom_colors = _split_color_attributes(mesh, obj.name)
 
-        source_geometry_signature = str(mesh.get(SOURCE_GEOMETRY_SIGNATURE_KEY, ""))
-        source_frame_signature = str(mesh.get(SOURCE_TANGENT_FRAME_SIGNATURE_KEY, ""))
-        current_geometry_signature, current_frame_signature = (
-            geometry_and_tangent_frame_signatures(mesh, uv_name=tangent_uv_name or "")
-        )
-        source_shading = str(mesh.get(SOURCE_SHADING_SIGNATURE_KEY, ""))
-        shading_valid = bool(
-            source_shading and source_shading == shading_signature(mesh)
-        )
-        source_geometry_valid = bool(
-            shading_valid
-            and source_geometry_signature
-            and current_geometry_signature == source_geometry_signature
-        )
-        source_normals = (
-            _point_vector_attribute(mesh, SOURCE_NORMAL_ATTRIBUTE)
-            if source_geometry_valid
-            else None
-        )
-        if (
-            source_geometry_valid
-            and source_normals is not None
-            and len(source_normals) == len(mesh.vertices)
-        ):
-            normals = source_normals
-            normals_per_vertex = True
-        else:
-            normals, normals_per_vertex = _mesh_normals(mesh)
+        vertex_positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", vertex_positions)
+        vertex_positions = vertex_positions.reshape(-1, 3)
 
-        source_frame_valid = bool(
-            source_geometry_valid
-            and source_frame_signature
-            and current_frame_signature == source_frame_signature
+        normals, tangents, tangent_signs = engine_corner_frame(
+            mesh, tangent_uv_name, label=obj.name
         )
-        _LOG.debug(
-            "Mesh export frame %s: source_normals=%s source_tangents=%s shading_snapshot=%s",
-            obj.name,
-            source_geometry_valid,
-            source_frame_valid,
-            bool(source_shading),
-        )
-        source_tangents = (
-            _point_vector_attribute(mesh, SOURCE_TANGENT_ATTRIBUTE)
-            if source_frame_valid
-            else None
-        )
-        source_tangent_signs = (
-            _point_float_attribute(mesh, SOURCE_TANGENT_SIGN_ATTRIBUTE)
-            if source_frame_valid
-            else None
-        )
-        if (
-            source_frame_valid
-            and source_tangents is not None
-            and source_tangent_signs is not None
-            and len(source_tangents) == len(mesh.vertices)
-            and len(source_tangent_signs) == len(mesh.vertices)
-        ):
-            tangents = np.ascontiguousarray(source_tangents[loop_vertices])
-            tangent_signs = np.ascontiguousarray(source_tangent_signs[loop_vertices])
-        else:
-            tangents, tangent_signs = _corner_tangents(mesh, tangent_uv_name)
-            tangents, tangent_signs = _fill_missing_tangents(
-                tangents,
-                tangent_signs,
-                None
-                if normals is None
-                else (normals[loop_vertices] if normals_per_vertex else normals),
-                obj.name,
-            )
+        # Held as the RED sign until the GLB is written.
+        tangent_signs = convert_wolvenkit_tangent_sign(tangent_signs)
 
         color_loops = [
-            (channel, _color_loop_values(attribute, loop_vertices))
+            (channel, _color_loop_values(attribute, loop_vertices, obj.name))
             for channel, attribute in standard_colors
         ]
         custom_color_loops = [
             (
                 canonical_garment_attribute(attribute.name),
-                _color_loop_values(attribute, loop_vertices),
+                _color_loop_values(attribute, loop_vertices, obj.name),
             )
             for attribute in custom_colors
             if export_garment_attributes or not is_garment_attribute(attribute.name)
@@ -1286,10 +978,6 @@ def build_export_submesh(
                     values = np.empty((len(mesh.loops), 4), dtype=np.float32)
                     values[:] = default
                     custom_color_loops.append((name, values))
-
-        vertex_positions = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-        mesh.vertices.foreach_get("co", vertex_positions)
-        vertex_positions = vertex_positions.reshape(-1, 3)
 
         if target.apply_modifiers:
             morph_targets, morph_normals, morph_tangents = (
@@ -1308,11 +996,6 @@ def build_export_submesh(
                 vertex_positions.shape[0],
                 export_garment_morph=export_garment_morph,
             )
-            preserved = (
-                source_morph_shading(obj, loop_vertices)
-                if morph_targets and source_frame_valid
-                else {}
-            )
             morph_normals, morph_tangents = [], []
             if morph_targets:
                 position_only = _position_only_morphs(obj)
@@ -1325,7 +1008,6 @@ def build_export_submesh(
                             if target[0] not in position_only
                         ],
                         tangent_uv_name,
-                        preserved=preserved,
                     )
                 except ValueError as error:
                     raise DirectMeshExportError(str(error)) from error
@@ -1341,30 +1023,42 @@ def build_export_submesh(
             obj.name,
         )
 
+        # Corners of one vertex that share a frame share the change a morph makes to it.
+        _shared, groups = stable_unique_integer_rows(
+            [
+                loop_vertices,
+                float32_bit_keys(normals),
+                float32_bit_keys(tangents),
+                float32_bit_keys(tangent_signs),
+            ]
+        )
+        morph_normals = [
+            (name, group_means(values, groups)) for name, values in morph_normals
+        ]
+        morph_tangents = [
+            (name, group_means(values, groups)) for name, values in morph_tangents
+        ]
+
         # Split key: any loop-domain divergence forces a new glTF vertex, since every
         # exported attribute lives on the vertex domain.
         flat_loops = triangles_loops.reshape(-1)
-        identities = source_vertex_indices(mesh, current_geometry_signature)
+        identities = source_vertex_indices(mesh, geometry_signature(mesh))
         corner_vertices = loop_vertices[flat_loops]
         key_columns = [
             corner_vertices if identities is None else identities[corner_vertices]
         ]
         if identities is not None:
             key_columns.append(float32_bit_keys(vertex_positions[corner_vertices]))
-            if normals is not None and normals_per_vertex:
-                key_columns.append(float32_bit_keys(normals[corner_vertices]))
             if joint_blocks is not None:
                 key_columns.append(joint_blocks[corner_vertices])
                 key_columns.append(float32_bit_keys(weight_blocks[corner_vertices]))
             for _, values in morph_targets:
                 key_columns.append(float32_bit_keys(values[corner_vertices]))
-        if normals is not None and not normals_per_vertex:
-            key_columns.append(float32_bit_keys(normals[flat_loops]))
-        if tangents is not None:
-            key_columns.append(float32_bit_keys(tangents[flat_loops]))
-            key_columns.append(float32_bit_keys(tangent_signs[flat_loops]))
+        key_columns.append(float32_bit_keys(normals[flat_loops]))
+        key_columns.append(float32_bit_keys(tangents[flat_loops]))
+        key_columns.append(float32_bit_keys(tangent_signs[flat_loops]))
         for _, _, uv in uv_layers:
-            key_columns.append(float32_bit_keys(uv[flat_loops]))
+            key_columns.append(float32_bit_keys(uv[flat_loops], finite=False))
         for _, color in color_loops:
             key_columns.append(float32_bit_keys(color[flat_loops]))
         for _, color in custom_color_loops:
@@ -1390,19 +1084,10 @@ def build_export_submesh(
         triangles = inverse.reshape(-1, 3).astype(np.int32)
 
         positions = np.ascontiguousarray(vertex_positions[source_vertices])
-        if normals is None:
-            split_normals = None
-        else:
-            split_normals = np.ascontiguousarray(
-                normals[source_vertices]
-                if normals_per_vertex
-                else normals[source_loops]
-            )
-        split_tangents = None
-        if tangents is not None:
-            split_tangents = np.empty((source_loops.shape[0], 4), dtype=np.float32)
-            split_tangents[:, :3] = tangents[source_loops]
-            split_tangents[:, 3] = tangent_signs[source_loops]
+        split_normals = np.ascontiguousarray(normals[source_loops])
+        split_tangents = np.empty((source_loops.shape[0], 4), dtype=np.float32)
+        split_tangents[:, :3] = tangents[source_loops]
+        split_tangents[:, 3] = tangent_signs[source_loops]
 
         split_uvs = []
         for channel_index, _, uv in uv_layers:
@@ -1447,13 +1132,19 @@ def build_export_submesh(
         # and compares it against the joint node globals, so a skinned mesh node has to
         # be identity; any residual object transform is baked into the geometry instead.
         relative = np.eye(4, dtype=np.float64)
-        if armature is not None:
+        if origin is not None:
+            relative = as_matrix_4x4(origin.inverted_safe() @ obj.matrix_world)
+        elif armature is not None:
             relative = as_matrix_4x4(
                 armature.matrix_world.inverted() @ obj.matrix_world
             )
         node_matrix_gltf = np.eye(4, dtype=np.float64)
     else:
-        relative = as_matrix_4x4(obj.matrix_world)
+        relative = as_matrix_4x4(
+            obj.matrix_world
+            if origin is None
+            else origin.inverted_safe() @ obj.matrix_world
+        )
         node_matrix_gltf = (
             np.eye(4, dtype=np.float64)
             if bake_transform
@@ -1603,6 +1294,8 @@ def _write_primitive(builder: GLBBuilder, submesh: ExportSubmesh) -> dict:
             name=f"{submesh.name}/{UV_ATTRIBUTES[channel_index]}",
             target=_ARRAY_BUFFER,
             include_bounds=False,
+            # The game stores some UVs at infinity.
+            finite=False,
         )
     for index, color in submesh.color_layers:
         attributes[COLOR_ATTRIBUTES[index]] = builder.add_float_accessor(
@@ -1707,6 +1400,9 @@ def build_direct_mesh_glb(
     export_garment_morph: bool = True,
     export_garment_attributes: bool = True,
     ensure_garment_attributes: bool = False,
+    origin=None,
+    bind_space=None,
+    collection=None,
 ):
     """Assemble the glTF document and BIN payload for a set of submesh objects, each the submesh of its position"""
     mesh_objects = [obj for obj in objects if obj.type == "MESH"]
@@ -1731,9 +1427,18 @@ def build_direct_mesh_glb(
     if armature is not None:
         armatures.setdefault(armature.name, armature)
     if len(armatures) > 1:
+        users = {}
+        for obj in mesh_objects:
+            found = _armature_of(obj)
+            if found is not None:
+                users.setdefault(found.name, []).append(obj.name)
         raise DirectMeshExportError(
-            "Direct mesh export requires a single armature; found "
-            + ", ".join(sorted(armatures))
+            "These meshes use different armatures, and a mesh exports with a single armature: "
+            + "; ".join(
+                f"{name} ({', '.join(users.get(name, ()))})"
+                for name in sorted(armatures)
+            )
+            + ". Move them onto one with Change Armature Target, or export them apart."
         )
     resolved_armature = armature or (
         next(iter(armatures.values())) if armatures else None
@@ -1741,7 +1446,9 @@ def build_direct_mesh_glb(
     if not is_skinned:
         resolved_armature = None
     binding = (
-        build_mesh_skeleton_binding(resolved_armature, mesh_objects)
+        build_mesh_skeleton_binding(
+            resolved_armature, mesh_objects, bind_space, collection
+        )
         if resolved_armature is not None
         else None
     )
@@ -1757,6 +1464,7 @@ def build_direct_mesh_glb(
             export_garment_morph=export_garment_morph,
             export_garment_attributes=export_garment_attributes,
             ensure_garment_attributes=ensure_garment_attributes,
+            origin=origin,
         )
         for obj in mesh_objects
     ]
@@ -1768,7 +1476,15 @@ def build_direct_mesh_glb(
                     submesh.name,
                 )
     submeshes = [
-        replace(submesh, name=submesh_name(index, lod_from_name(obj.name)))
+        replace(
+            submesh,
+            name=submesh_name(
+                index,
+                lod_from_name(obj.name),
+                doubled=is_doubled(obj.name),
+                count=len(mesh_objects),
+            ),
+        )
         for index, (obj, submesh) in enumerate(zip(mesh_objects, submeshes))
     ]
     return assemble_mesh_document(submeshes, binding)

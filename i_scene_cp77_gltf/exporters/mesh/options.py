@@ -10,7 +10,6 @@ class GlbExportOptions:
     is_skinned: bool = True
     try_fix: bool = False
     apply_transform: bool = True
-    export_tracks: bool = True
     apply_modifiers: bool = True
     called_from_loop: bool = False
     selected_action_names: Any = None

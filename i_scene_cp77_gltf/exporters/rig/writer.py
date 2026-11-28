@@ -36,6 +36,7 @@ from ...redSpace.transforms import (
     red_model_transform_to_current_bone,
 )
 from .errors import RigExportError
+from .parts import write_parts
 from .references import remap_bone_references
 
 
@@ -87,7 +88,7 @@ def _ordered_export_bones(arm_data, lod_counts=()):
     """The bones in export order, parents first, and each bone's LOD rank"""
     bones = list(arm_data.bones)
     if not bones:
-        return [], {}
+        return [], {}, []
 
     legacy_names = [str(value) for value in arm_data.get("boneNames", [])]
     source_index_by_name = _source_name_index(legacy_names)
@@ -134,6 +135,39 @@ def _ordered_export_bones(arm_data, lod_counts=()):
             priority_by_name[name] = (0, lod - 0.5, collection_index, name)
             rank_by_name[name] = lod - 0.5
 
+    # A LOD evaluates a bone with its parent, so no bone ranks ahead of its parent.
+    effective = {}
+
+    def effective_rank(name):
+        if name not in effective:
+            parent = bone_by_name[name].parent
+            own = rank_by_name[name]
+            above = effective_rank(str(parent.name)) if parent is not None else own
+            effective[name] = None if own is None or above is None else max(own, above)
+        return effective[name]
+
+    lod_leavers = []
+    for collection_index, bone in enumerate(bones):
+        name = str(bone.name)
+        rank = effective_rank(name)
+        own = rank_by_name[name]
+        if rank == own:
+            continue
+        # The first count is the coarsest LOD: with n counts, position p is LOD n - p.
+        left = [
+            len(lod_counts) - position
+            for position, count in enumerate(lod_counts)
+            if own < int(count) and (rank is None or rank >= int(count))
+        ]
+        if name in source_ranks and left:
+            lod_leavers.append((name, str(bone.parent.name), left))
+        priority_by_name[name] = (
+            (1, collection_index, collection_index, name)
+            if rank is None
+            else (0, rank, collection_index, name)
+        )
+    rank_by_name = effective
+
     children_by_name = {name: [] for name in bone_by_name}
     indegree = {name: 0 for name in bone_by_name}
     for bone in bones:
@@ -166,7 +200,7 @@ def _ordered_export_bones(arm_data, lod_counts=()):
     if len(ordered) != len(bones):
         cyclic = sorted(name for name, degree in indegree.items() if degree > 0)
         raise ValueError(f"Cycle detected in armature hierarchy: {', '.join(cyclic)}")
-    return ordered, rank_by_name
+    return ordered, rank_by_name, lod_leavers
 
 
 def _parent_indices_for_ordered_bones(bones):
@@ -422,7 +456,7 @@ def _is_identity_rigid_delta(matrix: Matrix, eps: float = RIGID_TOLERANCE) -> bo
 
 def _build_topology_export_context(arm_obj, root: dict):
     arm_data = arm_obj.data
-    bones, rank_by_name = _ordered_export_bones(
+    bones, rank_by_name, lod_leavers = _ordered_export_bones(
         arm_data, root.get("levelOfDetailStartIndices") or ()
     )
     parents = _parent_indices_for_ordered_bones(bones)
@@ -552,6 +586,7 @@ def _build_topology_export_context(arm_obj, root: dict):
         "source_names": source_names,
         "source_indices": source_indices,
         "lod_ranks": [rank_by_name[str(bone.name)] for bone in bones],
+        "lod_leavers": lod_leavers,
         "frame_deltas": frame_deltas,
         "unchanged": unchanged,
         "imported_pose_name": imported_pose_name,
@@ -575,8 +610,6 @@ def _export_pose_from_context(
     model_matrices = [None] * len(bones)
     local_transforms = [None] * len(bones)
     model_transforms = [None] * len(bones)
-    preserved_count = 0
-    reconstructed_count = 0
     nonuniform_scaled_edit_count = 0
     visiting = set()
 
@@ -592,7 +625,7 @@ def _export_pose_from_context(
         return False
 
     def resolve(index: int):
-        nonlocal preserved_count, reconstructed_count, nonuniform_scaled_edit_count
+        nonlocal nonuniform_scaled_edit_count
         cached = model_matrices[index]
         if cached is not None:
             return cached
@@ -607,7 +640,6 @@ def _export_pose_from_context(
 
         source_local = None
         source_model = None
-        source_parent = None
         model_reference = None
         if source_index is not None:
             if source_pose["local_values"] and source_index < len(
@@ -616,33 +648,14 @@ def _export_pose_from_context(
                 source_local = source_pose["local_values"][source_index]
             if source_index < len(source_pose["model_matrices"]):
                 source_model = source_pose["model_matrices"][source_index]
-            if source_index < len(source_pose["parents"]):
-                source_parent = source_pose["parents"][source_index]
             if source_pose["model_values"] and source_index < len(
                 source_pose["model_values"]
             ):
                 model_reference = source_pose["model_values"][source_index]
 
-        current_parent_source = (
-            source_indices[parent_index] if parent_index >= 0 else -1
-        )
-        # Edits are model-space, so a bone the user left alone keeps its model transform; its local transform
-        # survives only while its parent's model transform does too.
-        own_unchanged = context["unchanged"][index]
-        can_preserve = (
-            source_local is not None
-            and source_model is not None
-            and own_unchanged
-            and (parent_index < 0 or context["unchanged"][parent_index])
-            and source_parent == current_parent_source
-        )
-
         if source_model is not None:
-            desired_model = (
-                source_model.copy()
-                if own_unchanged
-                else source_model @ context["frame_deltas"][index]
-            )
+            # The game transform carried by the bone's change since import, in the bone's own frame.
+            desired_model = source_model @ context["frame_deltas"][index]
         elif source_index is not None:
             # This pose is absent for the source bone. Reuse the imported edited model
             # rather than inventing another orientation.
@@ -655,36 +668,25 @@ def _export_pose_from_context(
                 else new_local.copy()
             )
 
-        if can_preserve:
-            local_matrix = source_pose["local_matrices"][source_index].copy()
-            local_transform = copy.deepcopy(source_local)
-            preserved_count += 1
-        else:
-            local_matrix = (
-                parent_model.inverted_safe() @ desired_model
-                if parent_model is not None
-                else desired_model.copy()
-            )
-            reference = source_local
-            local_transform = _matrix_to_qs_transform(
-                local_matrix,
-                reference,
-                scale_override=None,
-                translation_w=1.0 if parent_index < 0 else 0.0,
-            )
-            reconstructed_count += 1
-            if has_nonuniform_scaled_ancestry(index):
-                nonuniform_scaled_edit_count += 1
-
-        if own_unchanged and source_model is not None and model_reference is not None:
-            model_transform = copy.deepcopy(model_reference)
-        else:
-            model_transform = _matrix_to_qs_transform(
-                desired_model,
-                model_reference,
-                scale_override=None,
-                translation_w=1.0,
-            )
+        local_matrix = (
+            parent_model.inverted_safe() @ desired_model
+            if parent_model is not None
+            else desired_model.copy()
+        )
+        local_transform = _matrix_to_qs_transform(
+            local_matrix,
+            source_local,
+            scale_override=None,
+            translation_w=1.0 if parent_index < 0 else 0.0,
+        )
+        if not context["unchanged"][index] and has_nonuniform_scaled_ancestry(index):
+            nonuniform_scaled_edit_count += 1
+        model_transform = _matrix_to_qs_transform(
+            desired_model,
+            model_reference,
+            scale_override=None,
+            translation_w=1.0,
+        )
 
         local_matrices[index] = local_matrix
         model_matrices[index] = desired_model
@@ -699,8 +701,6 @@ def _export_pose_from_context(
     return {
         "local_transforms": local_transforms,
         "model_transforms": model_transforms,
-        "preserved_transform_count": preserved_count,
-        "reconstructed_transform_count": reconstructed_count,
         "nonuniform_scaled_edit_count": nonuniform_scaled_edit_count,
     }
 
@@ -773,6 +773,7 @@ def build_rig_json_from_armature(
         if topology_changed
         else []
     )
+    write_parts(root, arm_obj, topology["bones"], topology["bone_names"])
 
     t_pose = _export_pose_from_context(
         topology, source_root, "boneTransforms", "referencePoseMS"
@@ -788,18 +789,11 @@ def build_rig_json_from_armature(
         else None
     )
 
-    # A rest edit reaches both poses; an untouched rig keeps its arrays as they were.
-    rest_edited = topology_changed or not all(topology["unchanged"])
-    if rest_edited or target in {"T_POSE", "ALL"}:
-        root["boneTransforms"] = copy.deepcopy(t_pose["local_transforms"])
-        if isinstance(root.get("referencePoseMS"), list) and root["referencePoseMS"]:
-            root["referencePoseMS"] = copy.deepcopy(t_pose["model_transforms"])
-    elif not isinstance(root.get("boneTransforms"), list) or len(
-        root["boneTransforms"]
-    ) != len(topology["bones"]):
-        root["boneTransforms"] = copy.deepcopy(t_pose["local_transforms"])
-
-    if a_pose is not None and (rest_edited or target in {"A_POSE", "ALL"}):
+    # Every transform is written from the bones, both poses.
+    root["boneTransforms"] = copy.deepcopy(t_pose["local_transforms"])
+    if isinstance(root.get("referencePoseMS"), list) and root["referencePoseMS"]:
+        root["referencePoseMS"] = copy.deepcopy(t_pose["model_transforms"])
+    if a_pose is not None:
         root["aPoseLS"] = copy.deepcopy(a_pose["local_transforms"])
         root["aPoseMS"] = copy.deepcopy(a_pose["model_transforms"])
 
@@ -842,22 +836,13 @@ def build_rig_json_from_armature(
     if source and ";" not in source:
         header.setdefault("ArchiveFileName", strip_json_suffix(source))
 
-    pose_summaries = [t_pose] + ([a_pose] if a_pose is not None else [])
     primary_pose = a_pose if target == "A_POSE" and a_pose is not None else t_pose
     summary = {
         "bone_count": len(topology["bones"]),
         "pose_target": target,
         "topology_changed": topology_changed,
         "source_template": bool(arm_data.get(RIG_EXPORT_TEMPLATE_KEY)),
-        "preserved_transform_count": primary_pose["preserved_transform_count"],
-        "reconstructed_transform_count": primary_pose["reconstructed_transform_count"],
         "nonuniform_scaled_edit_count": primary_pose["nonuniform_scaled_edit_count"],
-        "total_preserved_transform_count": sum(
-            p["preserved_transform_count"] for p in pose_summaries
-        ),
-        "total_reconstructed_transform_count": sum(
-            p["reconstructed_transform_count"] for p in pose_summaries
-        ),
         "new_bone_count": sum(index is None for index in topology["source_indices"]),
         "deleted_bone_count": max(
             0,
@@ -865,6 +850,7 @@ def build_rig_json_from_armature(
             - sum(index is not None for index in topology["source_indices"]),
         ),
         "dropped_references": dropped_references,
+        "lod_leavers": topology["lod_leavers"] if topology_changed else [],
     }
     return document, summary
 
@@ -924,6 +910,12 @@ def export_active_rig(context, filepath: str) -> OperationResult:
             f" and {len(dropped) - 5} more" if len(dropped) > 5 else ""
         )
         warnings.append(f"Removed with the deleted bones: {listed}.")
+    for name, parent, lods in summary.get("lod_leavers") or ():
+        listed = " and ".join(f"LOD {lod}" for lod in sorted(lods))
+        verb = "skips" if len(lods) == 1 else "skip"
+        warnings.append(
+            f"{name} now sits under {parent}, which {listed} {verb}, so {name} is no longer evaluated there."
+        )
     if summary.get("nonuniform_scaled_edit_count"):
         warnings.append(
             "Edited bones under a nonuniform source scale were reconstructed approximately."

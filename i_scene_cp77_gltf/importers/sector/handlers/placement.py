@@ -420,10 +420,7 @@ class InstancedDestructiblePlacementHandler:
             )
 
         local_matrices = context.transform_buffers.destructible_matrices(context.data)
-        appearance_name = cname_text(
-            context.data.get("appearanceName"),
-            context.node.mesh_appearance,
-        )
+        mesh_appearance = context.node.mesh_appearance
 
         placed = 0
         for source in context.instances:
@@ -441,7 +438,7 @@ class InstancedDestructiblePlacementHandler:
                 cp77_node_data_index=source.index,
                 mesh=meshname,
                 cp77_placed_count=len(local_matrices),
-                appearanceName=appearance_name,
+                meshAppearance=mesh_appearance,
             )
 
             for element_index, local_matrix in local_matrices:
@@ -460,7 +457,7 @@ class InstancedDestructiblePlacementHandler:
                     cp77_node_data_index=source.index,
                     mesh=meshname,
                     cp77_element_idx=element_index,
-                    appearanceName=appearance_name,
+                    meshAppearance=mesh_appearance,
                 )
                 placed += 1
 

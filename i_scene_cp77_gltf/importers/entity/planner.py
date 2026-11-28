@@ -224,6 +224,92 @@ def _is_zero_mask_culled(component: Any) -> bool:
         return False
 
 
+def _rig_component_key(component: dict) -> tuple[str, str]:
+    return (
+        component_name(component).casefold(),
+        depot_path_key(depot_path(component, "rig", normalize=False)),
+    )
+
+
+def _collect_rig_components(
+    source_components: Iterable[dict],
+    control_binding_lookup: Mapping[Any, dict] | None,
+    output: list[dict],
+    seen: set[tuple[str, str]],
+    targets: dict[int, str],
+) -> None:
+    for component in source_components or ():
+        if not is_animated_rig_component(component):
+            continue
+        key = _rig_component_key(component)
+        if key in seen:
+            continue
+        seen.add(key)
+        output.append(component)
+        targets[id(component)] = animated_component_control_target(
+            component, control_binding_lookup
+        )
+
+
+def _unlisted_appearance(name, ent_apps, by_appearance, by_name, resolve, load_app):
+    """(.app depot, .app path, parsed .app) of an appearance the entity's .app files hold but no entry names, or None"""
+    if (
+        name in {"", "default", "BASE_COMPONENTS_ONLY"}
+        or resolve_ent_appearance_alias(name, ent_apps, by_appearance, by_name)[0] >= 0
+    ):
+        return None
+    for app_depot in dict.fromkeys(
+        depot_path(entry, "appearanceResource", normalize=False) for entry in ent_apps
+    ):
+        app_path = resolve(app_depot, ".app.json") if app_depot else ""
+        parsed_app = load_app(app_path) if app_path else None
+        if parsed_app is not None and name in parsed_app.appearances_by_name:
+            return app_depot, app_path, parsed_app
+    return None
+
+
+def shown_appearance_plan(appearance_plans, default_appearance):
+    """The plan of the appearance an import shows: the default's, else the first"""
+    return next(
+        (
+            plan
+            for plan in appearance_plans
+            if default_appearance in (plan.resolved_name, plan.display_name)
+        ),
+        appearance_plans[0] if appearance_plans else None,
+    )
+
+
+def appearance_rig_order(
+    rig_plan: EntityRigPlan, appearance_plan: EntityAppearancePlan
+) -> tuple[tuple[dict, str], ...]:
+    """The appearance's own animated rig components in merge order after the entity's, each with its control target"""
+    parsed_app = appearance_plan.parsed_app
+    if parsed_app is None:
+        return ()
+    base = [plan.component for plan in rig_plan.base_components]
+    targets = {id(plan.component): plan.control_target for plan in rig_plan.base_components}
+    seen = {_rig_component_key(component) for component in base}
+    components = list(base)
+    _collect_rig_components(
+        appearance_plan.appearance_components,
+        build_embedded_handle_lookup(
+            parsed_app.chunks_by_appearance_name.get(appearance_plan.parsed_app_name, ()),
+            "controlBinding",
+        ),
+        components,
+        seen,
+        targets,
+    )
+    base_ids = {id(component) for component in base}
+    ordered, _messages = order_animated_rig_components(components, targets)
+    return tuple(
+        (component, targets.get(id(component), ""))
+        for component in ordered
+        if id(component) not in base_ids
+    )
+
+
 def compile_entity_import_plan(
     *,
     parsed_entity: Any,
@@ -285,10 +371,39 @@ def compile_entity_import_plan(
         chunks: tuple[dict, ...] | None = None
         used_root_fallback = False
 
+        unlisted = (
+            _unlisted_appearance(
+                requested_name,
+                ent_apps,
+                by_appearance,
+                by_name,
+                resource_resolver,
+                load_app,
+            )
+            if exact_index is None and ent_apps
+            else None
+        )
         if exact_index is None and requested_name == "BASE_COMPONENTS_ONLY":
             chunks = tuple(ent_component_data or ()) or None
         elif not ent_apps and ent_component_data:
             chunks = tuple(ent_component_data)
+        elif unlisted is not None:
+            # Other copies of the .ent list it; it has no entry here until it is exported.
+            app_resource_depot, app_resource_path, parsed_app = unlisted
+            display_name = resolved_name = parsed_app_name = requested_name
+            appearance_components = tuple(
+                parsed_app.components_by_appearance_name.get(requested_name, ())
+            )
+            if appearance_components:
+                merged_components = merge_components_first_wins(
+                    ent_components, appearance_components
+                )
+            app_chunks = parsed_app.chunks_by_appearance_name.get(requested_name)
+            chunks = tuple(app_chunks) if app_chunks is not None else None
+            messages.append(
+                f"appearance {requested_name} has no entry; importing it from "
+                f"{os.path.basename(app_resource_path)}"
+            )
         elif ent_apps:
             if exact_index is None:
                 entity_appearance_index, resolved_name, resolve_messages = (
@@ -438,28 +553,6 @@ def compile_entity_import_plan(
                 if mesh_path and not entry.get("mesh_path"):
                     entry["mesh_path"] = mesh_path
 
-    def collect_rig_components(
-        source_components: Iterable[dict],
-        control_binding_lookup: Mapping[Any, dict] | None,
-        output: list[dict],
-        seen: set[tuple[str, str]],
-        targets: dict[int, str],
-    ) -> None:
-        for component in source_components or ():
-            if not is_animated_rig_component(component):
-                continue
-            key = (
-                component_name(component).casefold(),
-                depot_path_key(depot_path(component, "rig", normalize=False)),
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-            output.append(component)
-            targets[id(component)] = animated_component_control_target(
-                component, control_binding_lookup
-            )
-
     root_control_lookup = build_embedded_handle_lookup(
         ent_component_data,
         "controlBinding",
@@ -470,7 +563,7 @@ def compile_entity_import_plan(
     seen_rig_components: set[tuple[str, str]] = set()
     control_targets: dict[int, str] = {}
 
-    collect_rig_components(
+    _collect_rig_components(
         root_component_index.rig_components,
         root_control_lookup,
         ordered_rig_components,
@@ -479,7 +572,8 @@ def compile_entity_import_plan(
     )
     base_ids = {id(component) for component in ordered_rig_components}
 
-    active_appearance = appearance_plans[0] if appearance_plans else None
+    # The armature carries the parts of the appearance the import shows.
+    active_appearance = shown_appearance_plan(appearance_plans, default_appearance)
     if active_appearance is not None and active_appearance.parsed_app is not None:
         active_chunks = active_appearance.parsed_app.chunks_by_appearance_name.get(
             active_appearance.parsed_app_name, ()
@@ -489,7 +583,7 @@ def compile_entity_import_plan(
             "controlBinding",
         )
         before_ids = {id(component) for component in ordered_rig_components}
-        collect_rig_components(
+        _collect_rig_components(
             active_appearance.appearance_components,
             active_control_lookup,
             ordered_rig_components,

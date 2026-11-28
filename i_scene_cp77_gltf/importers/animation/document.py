@@ -15,7 +15,6 @@ from ...animation.model.clip.metadata import (
     FPS,
     SKIN_EXTRAS_SNAPSHOT_KEY,
     SOURCE_REST_SNAPSHOT_KEY,
-    TRACKS_IMPORTED_KEY,
     AnimationMetadataError,
     normalize_animation_extras,
     track_payload_duration,
@@ -53,12 +52,9 @@ from ...blender.armature import inheritance_issue, rest_model_matrices
 from ...blender.context import BlenderContextSnapshot
 from ...blender.event_markers import sync_markers_from_events
 from ...blender.keyframes import (
-    action_curve_map,
     assign_action_with_slot,
     bulk_set_keyframes,
     get_action_fcurves,
-    property_curve_fingerprint,
-    transform_curve_fingerprint,
     write_pose_curves,
 )
 from ...blender.tracks import import_anim_tracks, prepare_anim_track_properties
@@ -133,7 +129,6 @@ class SampledAnimation:
     extras: dict
     duration_seconds: float = 0.0
     has_scale_channels: bool = False
-    source_channels: tuple[ParsedGLTFChannel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,7 +159,6 @@ class SparseAnimation:
     frame_count: int
     source_keypoints: int
     duration_seconds: float = 0.0
-    source_channels: tuple[ParsedGLTFChannel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -545,7 +539,6 @@ def sample_animation(
         extras=extras,
         duration_seconds=max(float(maximum_time), track_payload_duration(extras)),
         has_scale_channels=has_scale_channels,
-        source_channels=channel_records,
     )
 
 
@@ -933,7 +926,6 @@ def sparse_animation(
         frame_count=max(1, _clip_end_frame(maximum_time, fps) + 1),
         source_keypoints=source_keypoints,
         duration_seconds=float(maximum_time),
-        source_channels=source_channels,
     )
 
 
@@ -1024,73 +1016,14 @@ def validate_target_armature(armature, binding: SkeletonBinding) -> tuple[str, .
     return target_names
 
 
-def _source_rest_snapshot(binding, target_binding, document, context) -> dict:
+def _source_rest_snapshot(binding, target_binding) -> dict:
     matrices = np.linalg.inv(target_binding.inverse_rest_relative)
-    authored_transforms = []
-    for index, node_index in enumerate(binding.joint_nodes):
-        node = document["nodes"][node_index]
-        if "matrix" in node or not np.allclose(
-            context.joint_default_prefixes[index], np.eye(4), atol=1e-12, rtol=0
-        ):
-            authored_transforms.append(None)
-        else:
-            authored_transforms.append(
-                {
-                    key: node[key]
-                    for key in ("translation", "rotation", "scale")
-                    if key in node
-                }
-            )
     return {
         "version": 1,
         "space": SOURCE_REST_SPACE_CONTRACT,
         "boneNames": list(binding.bone_names),
         "matrices": matrices.reshape(len(matrices), 16).tolist(),
-        "gltfTransforms": authored_transforms,
     }
-
-
-def _source_channels_snapshot(action, armature, target_binding, channels) -> dict:
-    """Preserve authored channels and their absence while imported curves remain unchanged"""
-    curve_map = action_curve_map(action, armature)
-    authored = {
-        (int(channel.joint_index), str(channel.path)): channel for channel in channels
-    }
-    payload = []
-    for joint_index in range(len(target_binding.bone_names)):
-        paths = {
-            "location": target_binding.location_paths[joint_index],
-            "rotation_quaternion": target_binding.rotation_paths[joint_index],
-            "scale": target_binding.scale_paths[joint_index],
-        }
-        transform_fingerprint = None
-        if np.any(np.abs(target_binding.basis_corrections[joint_index, :3, 3]) > 1e-8):
-            transform_fingerprint = transform_curve_fingerprint(curve_map, paths)
-        for path, property_name, width in (
-            ("translation", "location", 3),
-            ("rotation", "rotation_quaternion", 4),
-            ("scale", "scale", 3),
-        ):
-            entry = {
-                "jointIndex": joint_index,
-                "path": path,
-                "curveFingerprint": transform_fingerprint
-                or property_curve_fingerprint(curve_map, paths[property_name], width),
-            }
-            channel = authored.get((joint_index, path))
-            if channel is None:
-                entry["omitted"] = True
-            else:
-                entry.update(
-                    interpolation=str(channel.interpolation),
-                    times=[float(value) for value in channel.times],
-                    values=[
-                        [float(component) for component in row]
-                        for row in channel.values
-                    ],
-                )
-            payload.append(entry)
-    return {"version": 1, "channels": payload}
 
 
 def build_target_binding(
@@ -1289,10 +1222,21 @@ def _build_sparse_pose_template(
         raise
 
 
+def _hold_clip_length(action, duration_seconds: float) -> bool:
+    """Keep a clip's length as its Manual Frame Range when no key reaches the end the GLB carries"""
+    start, end = (float(value) for value in action.frame_range)
+    length = float(duration_seconds) * FPS
+    if start + length <= end + 1e-4:
+        return False
+    action.use_frame_range = True
+    action.frame_start = start
+    action.frame_end = start + length
+    return True
+
+
 def _write_sparse_pose_action(
     armature,
     sparse,
-    import_tracks,
     target_binding,
     template_action=None,
     template_curve_count=0,
@@ -1368,26 +1312,17 @@ def _write_sparse_pose_action(
             time.perf_counter() - metadata_started
         )
 
-        track_stats = {
-            "curve_count": 0,
-            "keypoint_count": 0,
-            "omitted_zero_count": 0,
-        }
-        if import_tracks:
-            tracks_started = time.perf_counter()
-            track_stats = (
-                import_anim_tracks(
-                    action,
-                    armature=armature,
-                    ensure_properties=False,
-                    extras=sparse.extras,
-                    replace_existing=False,
-                )
-                or track_stats
-            )
-            timing_totals["track_curves"] = timing_totals.get("track_curves", 0.0) + (
-                time.perf_counter() - tracks_started
-            )
+        tracks_started = time.perf_counter()
+        track_stats = import_anim_tracks(
+            action,
+            armature=armature,
+            ensure_properties=False,
+            extras=sparse.extras,
+            replace_existing=False,
+        )
+        timing_totals["track_curves"] = timing_totals.get("track_curves", 0.0) + (
+            time.perf_counter() - tracks_started
+        )
 
         return action, {
             "pose_curves": pose_curve_count,
@@ -1396,7 +1331,6 @@ def _write_sparse_pose_action(
             "pose_override_keypoints": pose_override_keypoint_count,
             "track_curves": int(track_stats.get("curve_count", 0)),
             "track_keypoints": int(track_stats.get("keypoint_count", 0)),
-            "omitted_zero_tracks": int(track_stats.get("omitted_zero_count", 0)),
         }
     except Exception:
         if bpy.data.actions.get(action.name) is action:
@@ -1408,7 +1342,6 @@ def _write_pose_action(
     armature,
     binding,
     sampled,
-    import_tracks,
     target_binding,
     timing_totals=None,
 ):
@@ -1442,26 +1375,17 @@ def _write_pose_action(
             time.perf_counter() - metadata_started
         )
 
-        track_stats = {
-            "curve_count": 0,
-            "keypoint_count": 0,
-            "omitted_zero_count": 0,
-        }
-        if import_tracks:
-            tracks_started = time.perf_counter()
-            track_stats = (
-                import_anim_tracks(
-                    action,
-                    armature=armature,
-                    ensure_properties=False,
-                    extras=sampled.extras,
-                    replace_existing=False,
-                )
-                or track_stats
-            )
-            timing_totals["track_curves"] = timing_totals.get("track_curves", 0.0) + (
-                time.perf_counter() - tracks_started
-            )
+        tracks_started = time.perf_counter()
+        track_stats = import_anim_tracks(
+            action,
+            armature=armature,
+            ensure_properties=False,
+            extras=sampled.extras,
+            replace_existing=False,
+        )
+        timing_totals["track_curves"] = timing_totals.get("track_curves", 0.0) + (
+            time.perf_counter() - tracks_started
+        )
 
         return action, {
             "pose_curves": pose_curve_count,
@@ -1470,7 +1394,6 @@ def _write_pose_action(
             "pose_override_keypoints": pose_keypoint_count,
             "track_curves": int(track_stats.get("curve_count", 0)),
             "track_keypoints": int(track_stats.get("keypoint_count", 0)),
-            "omitted_zero_tracks": int(track_stats.get("omitted_zero_count", 0)),
         }
     except Exception:
         if bpy.data.actions.get(action.name) is action:
@@ -1482,9 +1405,9 @@ def _import_anims_glb_to_armature_impl(
     filepath: str,
     armature=None,
     *,
-    import_tracks: bool = True,
     verbose: bool = False,
     assign_action: bool = True,
+    keep_clip_length: bool = True,
 ):
     started_at = time.perf_counter()
     glb = read_gltf_container(filepath)
@@ -1515,6 +1438,7 @@ def _import_anims_glb_to_armature_impl(
     file_name = os.path.basename(filepath)
     importable = []
     skipped_clips = []
+    held_clips = []
     schema_versions = {}
     for animation_index, animation in enumerate(animations):
         try:
@@ -1591,7 +1515,6 @@ def _import_anims_glb_to_armature_impl(
     total_pose_override_keypoints = 0
     total_track_curves = 0
     total_track_keypoints = 0
-    total_omitted_zero_tracks = 0
     blender_timing = {
         "action_shell": 0.0,
         "pose_curves": 0.0,
@@ -1606,9 +1529,7 @@ def _import_anims_glb_to_armature_impl(
             ORIGIN_PLUGIN,
             source_path=filepath,
         )
-        source_rest_snapshot = _source_rest_snapshot(
-            binding, target_binding, glb.document, sampling_context
-        )
+        source_rest_snapshot = _source_rest_snapshot(binding, target_binding)
         store_json_snapshot(armature, SKIN_EXTRAS_SNAPSHOT_KEY, skin_extras)
         store_json_snapshot(
             armature,
@@ -1626,7 +1547,7 @@ def _import_anims_glb_to_armature_impl(
                 str(index): str(name) for index, name in enumerate(track_names)
             }
 
-        if import_tracks and prepare_anim_track_properties(
+        if prepare_anim_track_properties(
             (animations[index].get("extras") or {} for index in importable),
             armature,
         ):
@@ -1673,7 +1594,6 @@ def _import_anims_glb_to_armature_impl(
                     action, action_stats = _write_sparse_pose_action(
                         armature,
                         sparse,
-                        import_tracks=import_tracks,
                         target_binding=target_binding,
                         template_action=sparse_template_action,
                         template_curve_count=sparse_template_curve_count,
@@ -1685,39 +1605,28 @@ def _import_anims_glb_to_armature_impl(
                         armature,
                         binding,
                         sampled,
-                        import_tracks=import_tracks,
                         target_binding=target_binding,
                         timing_totals=blender_timing,
                     )
                 clip_action_seconds = time.perf_counter() - action_started
-                # Persist the authoritative clip length so re-export preserves a static
-                # tail even when the trailing keyframes hold a constant pose.
                 mark_origin(
                     action,
                     ORIGIN_PLUGIN,
                     source_path=filepath,
                 )
-                action["cp77_direct_anim_frame_count"] = int(clip_frame_count)
-                action[TRACKS_IMPORTED_KEY] = bool(import_tracks)
-                action["cp77_direct_anim_duration_seconds"] = float(
+                if keep_clip_length and _hold_clip_length(
+                    action,
                     sparse.duration_seconds
                     if sparse is not None
-                    else sampled.duration_seconds
-                )
+                    else sampled.duration_seconds,
+                ):
+                    held_clips.append(action.name)
                 # Each action keeps the skin and rest it was imported with, for its own export.
                 store_action_source(
                     action,
                     source_name=sparse.name if sparse is not None else sampled.name,
                     skin=skin_extras,
                     source_rest=source_rest_snapshot,
-                    source_channels=_source_channels_snapshot(
-                        action,
-                        armature,
-                        target_binding,
-                        sparse.source_channels
-                        if sparse is not None
-                        else sampled.source_channels,
-                    ),
                 )
             except _CLIP_DATA_ERRORS as error:
                 rollback_import_child(
@@ -1741,7 +1650,6 @@ def _import_anims_glb_to_armature_impl(
             total_pose_override_keypoints += action_stats["pose_override_keypoints"]
             total_track_curves += action_stats["track_curves"]
             total_track_keypoints += action_stats["track_keypoints"]
-            total_omitted_zero_tracks += action_stats["omitted_zero_tracks"]
             created_actions.append(action)
             if verbose and (
                 clip_number == 1
@@ -1799,13 +1707,12 @@ def _import_anims_glb_to_armature_impl(
         )
         _LOG.debug(
             "Payload: pose=%d curves/%d keys, tracks=%d curves/%d keys, "
-            "omitted_zero_tracks=%d, sparse_clips=%d, dense_clips=%d, "
+            "sparse_clips=%d, dense_clips=%d, "
             "pose_template=%d curves/%d keys, python_pose_writes=%d curves/%d keys",
             total_pose_curves,
             total_pose_keypoints,
             total_track_curves,
             total_track_keypoints,
-            total_omitted_zero_tracks,
             sparse_clip_count,
             dense_clip_count,
             sparse_template_curve_count,
@@ -1833,6 +1740,11 @@ def _import_anims_glb_to_armature_impl(
         )
 
     warnings = _schema_warnings(file_name, schema_versions)
+    if held_clips:
+        warnings.append(
+            f"{file_name}: {len(held_clips)} clip(s) end their keys before their length; kept it as the "
+            f"Manual Frame Range: {', '.join(held_clips[:5])}"
+        )
     if skipped_clips:
         warnings.append(
             f"{file_name}: skipped {len(skipped_clips)} of {len(animations)} "
@@ -1859,7 +1771,6 @@ def _import_anims_glb_to_armature_impl(
         "pose_override_keypoint_count": total_pose_override_keypoints,
         "track_curve_count": total_track_curves,
         "track_keypoint_count": total_track_keypoints,
-        "omitted_zero_track_count": total_omitted_zero_tracks,
         "blender_timing": dict(blender_timing),
         "skin_extras_keys": tuple(binding.skin_extras.keys()),
         "sparse_clip_count": sparse_clip_count,
@@ -1870,7 +1781,7 @@ def _import_anims_glb_to_armature_impl(
 
 
 def import_anims_glb_to_armature(
-    filepath, armature=None, *, import_tracks=True, verbose=False, assign_action=True
+    filepath, armature=None, *, verbose=False, assign_action=True, keep_clip_length=True
 ):
     """Import actions and an optional reconstructed rig as one reversible transaction"""
     active = current_import_transaction()
@@ -1883,9 +1794,9 @@ def import_anims_glb_to_armature(
             result = _import_anims_glb_to_armature_impl(
                 filepath,
                 armature,
-                import_tracks=import_tracks,
                 verbose=verbose,
                 assign_action=assign_action,
+                keep_clip_length=keep_clip_length,
             )
     except Exception as error:
         report = owner.rollback() if active is None else owner.rollback_to(savepoint)

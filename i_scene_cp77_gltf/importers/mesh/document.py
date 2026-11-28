@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ...assetio.values import coerce_int
 from ...bartmoss.geometry import (
     drop_degenerate_triangles,
     isolate_repeated_triangle_faces,
@@ -13,9 +12,9 @@ from ...bartmoss.geometry import (
 from ...gltf.accessors import FLOAT, GLTFAccessorReader
 from ...gltf.container import GLBContainerError, read_gltf_container
 from ...gltf.garment_support import (
-    GARMENT_SUPPORT_MORPH,
     canonical_garment_attribute,
     is_garment_attribute,
+    is_garment_support_morph,
 )
 from ...gltf.mesh_contract import (
     COLOR_ATTRIBUTES,
@@ -34,7 +33,7 @@ from ...gltf.skeleton import (
     build_sampling_context,
     build_skeleton_binding,
 )
-from ...redSpace.tangent import convert_wolvenkit_tangent_sign
+from ...gltf.submesh import lod_from_name
 from ...redSpace.transforms import gltf_matrix_to_red, gltf_vectors_to_red
 from ...redSpace.uv import convert_wolvenkit_uv_channel
 
@@ -44,13 +43,11 @@ _FRAME_EPSILON = 1.0e-12
 _WEIGHT_TOLERANCE = 1.0e-5
 _REPAIR_LABELS = {
     "normals": "degenerate normal(s) rebuilt from adjacent faces",
-    "tangents": "degenerate tangent(s) rebuilt perpendicular to the normal",
-    "tangent_signs": "tangent handedness value(s) snapped to +/-1",
     "invalid_joints": "influence(s) on joints outside the skin cleared",
     "negative_weights": "negative weight(s) cleared",
     "renormalized_weights": "vertex weight set(s) renormalized",
     "unweighted": "skinned vertex(es) without weights left unassigned",
-    "uvs": "non-finite UV(s) set to 0",
+    "uvs": "non-finite UV(s) kept as stored",
 }
 
 
@@ -89,7 +86,6 @@ class Submesh:
     positions: np.ndarray
     triangles: np.ndarray
     normals: np.ndarray | None
-    tangents: np.ndarray | None
     mesh_index: int = -1
     node_index: int = -1
     skin_index: int | None = None
@@ -106,8 +102,6 @@ class Submesh:
     joint_weights: np.ndarray | None = None
     skinning_warning: str = ""
     morph_targets: list[tuple[str, np.ndarray]] = field(default_factory=list)
-    morph_normals: list[tuple[str, np.ndarray]] = field(default_factory=list)
-    morph_tangents: list[tuple[str, np.ndarray]] = field(default_factory=list)
     mesh_extras: dict = field(default_factory=dict)
     node_extras: dict = field(default_factory=dict)
     source_vertex_indices: np.ndarray | None = None
@@ -151,17 +145,7 @@ class DirectMeshData:
         ]
         if not details:
             return ""
-        return (
-            f"{os.path.basename(self.source_path)}: imported with repaired "
-            f"vertex data ({', '.join(details)})"
-        )
-
-
-def _lod_from_name(name: str) -> int:
-    marker_position = name.rfind("_LOD_")
-    if marker_position < 0:
-        return 1
-    return coerce_int(name[marker_position + 5 :], 1, unwrap=False)
+        return f"{os.path.basename(self.source_path)}: on import, {', '.join(details)}"
 
 
 def _rotate_vectors(values) -> np.ndarray:
@@ -357,42 +341,28 @@ def _decode_morph_targets(
         raise DirectMeshImportError(
             "Morph targetNames must uniquely name every target in order."
         )
-    positions, normals, tangents = [], [], []
+    positions = []
     for index, target in enumerate(targets):
         name = names[index] if names is not None else f"morph_{index}"
-        if (
-            not import_garment_support
-            and name.casefold() == GARMENT_SUPPORT_MORPH.casefold()
-        ):
+        if not import_garment_support and is_garment_support_morph(name):
             continue
-        channels = {}
-        for semantic in ("POSITION", "NORMAL", "TANGENT"):
-            accessor_index = target.get(semantic)
-            if accessor_index is None:
-                continue
-            values = reader.read(accessor_index, dtype=np.float32)
-            accessor = reader.accessors[accessor_index]
-            if (
-                values.shape != (vertex_count, 3)
-                or accessor.get("componentType") != FLOAT
-                or accessor.get("normalized", False)
-                or not np.all(np.isfinite(values))
-            ):
-                raise DirectMeshImportError(
-                    f"Morph {name!r} {semantic} must contain finite FLOAT VEC3 deltas for every vertex."
-                )
-            channels[semantic] = _rotate_vectors(values)
-        positions.append(
-            (
-                name,
-                channels.get("POSITION", np.zeros((vertex_count, 3), dtype=np.float32)),
+        accessor_index = target.get("POSITION")
+        if accessor_index is None:
+            positions.append((name, np.zeros((vertex_count, 3), dtype=np.float32)))
+            continue
+        values = reader.read(accessor_index, dtype=np.float32)
+        accessor = reader.accessors[accessor_index]
+        if (
+            values.shape != (vertex_count, 3)
+            or accessor.get("componentType") != FLOAT
+            or accessor.get("normalized", False)
+            or not np.all(np.isfinite(values))
+        ):
+            raise DirectMeshImportError(
+                f"Morph {name!r} POSITION must contain finite FLOAT VEC3 deltas for every vertex."
             )
-        )
-        if "NORMAL" in channels:
-            normals.append((name, channels["NORMAL"]))
-        if "TANGENT" in channels:
-            tangents.append((name, channels["TANGENT"]))
-    return positions, normals, tangents
+        positions.append((name, _rotate_vectors(values)))
+    return positions
 
 
 def _decode_uv_layers(reader, attributes, restore_red_uvs):
@@ -465,16 +435,6 @@ def _decode_custom_colors(reader, attributes, import_garment_support):
     return decoded
 
 
-def _decode_tangents(reader, accessor, *, restore_red_space: bool):
-    raw = reader.read(accessor, dtype=np.float32)
-    result = np.empty((raw.shape[0], 4), dtype=np.float32)
-    result[:, :3] = gltf_vectors_to_red(raw)
-    result[:, 3] = (
-        convert_wolvenkit_tangent_sign(raw[:, 3]) if restore_red_space else raw[:, 3]
-    )
-    return result
-
-
 def _degenerate_rows(values):
     finite = np.all(np.isfinite(values), axis=1)
     lengths_squared = np.einsum(
@@ -519,35 +479,6 @@ def _repair_vertex_frames(submesh, repairs):
             submesh.normals = normals
             repairs["normals"] = int(np.count_nonzero(degenerate))
 
-    tangents = submesh.tangents
-    if tangents is None:
-        return
-    degenerate = _degenerate_rows(tangents[:, :3])
-    signs = tangents[:, 3]
-    invalid_signs = ~(
-        np.isfinite(signs)
-        & np.isclose(np.abs(signs), 1.0, rtol=0, atol=_WEIGHT_TOLERANCE)
-    )
-    if not np.any(degenerate) and not np.any(invalid_signs):
-        return
-    tangents = tangents.copy()
-    if np.any(degenerate):
-        reference = (
-            np.asarray(normals[degenerate], dtype=np.float64)
-            if normals is not None
-            else np.tile((0.0, 0.0, 1.0), (int(np.count_nonzero(degenerate)), 1))
-        )
-        axis = np.zeros_like(reference)
-        axis[:, 0] = 1.0
-        axis[np.abs(reference[:, 0]) > 0.9] = (0.0, 1.0, 0.0)
-        projected = axis - reference * np.einsum("ij,ij->i", axis, reference)[:, None]
-        tangents[degenerate, :3] = _unit_rows(projected, (1.0, 0.0, 0.0))
-        repairs["tangents"] = int(np.count_nonzero(degenerate))
-    if np.any(invalid_signs):
-        tangents[invalid_signs, 3] = np.where(signs[invalid_signs] < 0.0, -1.0, 1.0)
-        repairs["tangent_signs"] = int(np.count_nonzero(invalid_signs))
-    submesh.tangents = tangents
-
 
 def _repair_skin_weights(submesh, joint_count, repairs):
     joints = submesh.joint_indices
@@ -582,26 +513,21 @@ def _repair_skin_weights(submesh, joint_count, repairs):
     submesh.joint_weights = np.ascontiguousarray(weights, dtype=np.float32)
 
 
-def _repair_uv_layers(submesh, repairs):
-    layers = []
-    cleared = 0
-    for channel_index, uv in submesh.uv_layers:
-        invalid = ~np.isfinite(uv).all(axis=1)
-        if np.any(invalid):
-            uv = uv.copy()
-            uv[invalid] = 0.0
-            cleared += int(np.count_nonzero(invalid))
-        layers.append((channel_index, uv))
-    if cleared:
-        submesh.uv_layers = layers
-        repairs["uvs"] = cleared
+def _count_non_finite_uvs(submesh, repairs):
+    """Count the UVs the game stores at infinity, which import and export as stored"""
+    count = sum(
+        int(np.count_nonzero(~np.isfinite(uv).all(axis=1)))
+        for _channel, uv in submesh.uv_layers
+    )
+    if count:
+        repairs["uvs"] = count
 
 
 def _repair_vertex_data(submesh, joint_count):
     """Repair per-vertex defects in place and return the repair counts"""
     repairs = {}
     _repair_vertex_frames(submesh, repairs)
-    _repair_uv_layers(submesh, repairs)
+    _count_non_finite_uvs(submesh, repairs)
     _repair_skin_weights(submesh, joint_count, repairs)
     return repairs
 
@@ -671,19 +597,9 @@ def _decode_submesh(
             )
 
     normal_accessor = attributes.get("NORMAL")
-    tangent_accessor = attributes.get("TANGENT")
     normals = (
         _rotate_vectors(reader.read(normal_accessor, dtype=np.float32))
         if normal_accessor is not None
-        else None
-    )
-    tangents = (
-        _decode_tangents(
-            reader,
-            tangent_accessor,
-            restore_red_space=restore_red_uvs,
-        )
-        if tangent_accessor is not None
         else None
     )
     skinning_warning = ""
@@ -693,7 +609,7 @@ def _decode_submesh(
         joint_indices = joint_weights = None
         skinning_warning = f"Mesh {name!r} has skin weights but its node has no skin; it imports without them."
 
-    morph_targets, morph_normals, morph_tangents = _decode_morph_targets(
+    morph_targets = _decode_morph_targets(
         reader,
         primitive,
         mesh_extras,
@@ -702,14 +618,13 @@ def _decode_submesh(
     )
     decoded = Submesh(
         name=name,
-        lod=_lod_from_name(name),
+        lod=lod_from_name(name),
         material_names=[
             str(value) for value in (mesh_extras.get("materialNames") or ())
         ],
         positions=positions,
         triangles=triangles,
         normals=normals,
-        tangents=tangents,
         mesh_index=mesh_index,
         node_index=node_index,
         skin_index=skin_index,
@@ -722,8 +637,6 @@ def _decode_submesh(
         joint_weights=joint_weights,
         skinning_warning=skinning_warning,
         morph_targets=morph_targets,
-        morph_normals=morph_normals,
-        morph_tangents=morph_tangents,
         mesh_extras=dict(mesh_extras),
         node_extras=dict(node_extras or {}),
     )
@@ -731,8 +644,6 @@ def _decode_submesh(
     arrays = {"POSITION": decoded.positions}
     if decoded.normals is not None:
         arrays["NORMAL"] = decoded.normals
-    if decoded.tangents is not None:
-        arrays["TANGENT"] = decoded.tangents
     arrays.update((f"TEXCOORD_{index}", values) for index, values in decoded.uv_layers)
     arrays.update((f"COLOR_{index}", values) for index, values in decoded.color_layers)
     if decoded.joint_indices is not None:
@@ -751,8 +662,6 @@ def _decode_submesh(
         for attribute_name, values in (
             *decoded.custom_colors,
             *decoded.morph_targets,
-            *decoded.morph_normals,
-            *decoded.morph_tangents,
         ):
             if (
                 values.ndim != 2
@@ -774,7 +683,6 @@ def _decode_submesh(
         for attribute in (
             "positions",
             "normals",
-            "tangents",
             "joint_indices",
             "joint_weights",
         ):
@@ -788,8 +696,6 @@ def _decode_submesh(
             "color_layers",
             "custom_colors",
             "morph_targets",
-            "morph_normals",
-            "morph_tangents",
         ):
             setattr(
                 decoded,

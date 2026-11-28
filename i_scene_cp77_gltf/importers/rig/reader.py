@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 
 import bmesh
@@ -25,10 +26,12 @@ from ...animation.domain.rig.naming import blender_bone_name, merged_bone_name
 from ...animation.model.clip.bones import ANIMATION_BONE_SET
 from ...animation.services.rig.repository import RigRepository, rig_source_document
 from ...assetio.documents import DocumentSession
+from ...assetio.headers import archive_depot_path
 from ...assetio.paths import strip_json_suffix
 from ...assetio.rig_documents import minimal_rig_document
 from ...assetio.values import cname_entry
 from ...bartmoss.matrix import flatten_matrix, transfer_matrix_delta
+from ...blender.action_metadata import apply_skin_extras
 from ...blender.armature import (
     apply_bind_matrices,
     build_apose_matrices,
@@ -36,6 +39,7 @@ from ...blender.armature import (
     precision_safe_bone_length,
     set_edit_bone_model_matrices,
 )
+from ...blender.armature_bones import resolve_data_bone
 from ...blender.armature_edit import ArmatureEditSession, atomic_armature_update
 from ...blender.context import safe_mode_switch
 from ...blender.rig_metadata import (
@@ -137,6 +141,28 @@ def _attach_imported_bone_matrices(arm_obj, source_model_matrices) -> None:
             del bone[RIG_IMPORT_SOURCE_MODEL_KEY]
 
 
+def _attach_animation_skin(
+    arm_obj, rig_data, source_rig_file: str, source_document: dict | None
+) -> None:
+    """Give an armature built from one game rig the animation skin an anims import gives its armature"""
+    paths = str(source_rig_file).removeprefix("metarig:").split(";")
+    # A MetaRig merged from several rigs exports against the source rig chosen in the export dialog.
+    if len(paths) != 1:
+        return
+    labelled = str(source_rig_file).startswith("metarig:")
+    apply_skin_extras(
+        arm_obj,
+        {
+            "rigPath": archive_depot_path(
+                paths[0], None if labelled else source_document
+            ),
+            "boneNames": list(rig_data.bone_names),
+            "boneParentIndexes": [int(value) for value in rig_data.parent_indices],
+            "trackNames": list(rig_data.track_names),
+        },
+    )
+
+
 def create_armature_from_data(
     filepath: str,
     bind_pose: str,
@@ -164,6 +190,7 @@ def create_armature_from_rig_files(
     source_label: str = "",
     assign_shapes: bool = True,
     rig_repository=None,
+    collection=None,
 ):
     """Build one JSON-derived armature by merging each later rig into the first"""
     rig_datas = []
@@ -190,6 +217,7 @@ def create_armature_from_rig_files(
         source_rig_file=merged_source,
         source_document=merged_rig_document(filepaths, merged, source_label, rig_datas),
         assign_shapes=assign_shapes,
+        collection=collection,
     )
 
 
@@ -217,9 +245,20 @@ def rig_data_to_root_chunk(rig_data) -> dict:
     }
 
 
+def _unsigned_zeros(value):
+    if isinstance(value, dict):
+        return {key: _unsigned_zeros(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_unsigned_zeros(item) for item in value]
+    if isinstance(value, float) and value == 0.0 and math.copysign(1.0, value) < 0.0:
+        return 0
+    return value
+
+
 def rig_data_definition_hash(rig_data) -> str:
     """Return a stable digest for the rig topology, rest pose, and tracks"""
-    payload = rig_data_to_root_chunk(rig_data)
+    # A -0 the rig file holds digests as the 0 it equals, so the digest does not depend on how a reader signs zero.
+    payload = _unsigned_zeros(rig_data_to_root_chunk(rig_data))
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -657,6 +696,7 @@ def create_armature_from_rig_data(
                 bone["cp77_rig_source_name"] = source_name
         _attach_rig_export_metadata(arm_obj, source_document)
         _attach_imported_bone_matrices(arm_obj, imported_model_matrices)
+        _attach_animation_skin(arm_obj, rig_data, source_rig_file, source_document)
     return arm_obj
 
 
@@ -725,45 +765,6 @@ def assign_part_groups(arm_obj, parts):
         return
 
     arm_data = arm_obj.data
-    bones = arm_data.bones
-    children_by_name = {}
-    for bone in bones:
-        if bone.parent:
-            children_by_name.setdefault(bone.parent.name, []).append(bone.name)
-
-    def collect_root_bones(tree):
-        roots = []
-        stack = [tree]
-        while stack:
-            current = stack.pop()
-            if not isinstance(current, dict):
-                continue
-            root_entry = current.get("rootBone", {})
-            root = root_entry.get("$value") if isinstance(root_entry, dict) else None
-            if root:
-                roots.append(root)
-            subtrees = current.get("subtreesToChange", [])
-            if subtrees:
-                stack.extend(reversed(subtrees))
-        return roots
-
-    descendants_cache = {}
-
-    def get_descendants(bone_name):
-        cached = descendants_cache.get(bone_name)
-        if cached is not None:
-            return cached
-        descendants = []
-        stack = list(reversed(children_by_name.get(bone_name, ())))
-        while stack:
-            child_name = stack.pop()
-            descendants.append(child_name)
-            children = children_by_name.get(child_name)
-            if children:
-                stack.extend(reversed(children))
-        descendants_cache[bone_name] = descendants
-        return descendants
-
     pose_rotation_bones = []
     pose_rotation_seen = set()
     final_bones_with_rot_ms = []
@@ -787,31 +788,11 @@ def assign_part_groups(arm_obj, parts):
         collection = arm_data.collections.get(part_name) or arm_data.collections.new(
             name=part_name
         )
-        for bone_entry in part.get("singleBones", []):
-            bone_name = (
-                bone_entry.get("$value") if isinstance(bone_entry, dict) else None
-            )
-            if isinstance(bone_name, str):
-                bone = bones.get(bone_name) or bones.get(merged_bone_name(bone_name))
-                if bone:
-                    collection.assign(bone)
-
-        for tree in part.get("treeBones", []):
-            if not isinstance(tree, dict):
-                continue
-            for root_name in collect_root_bones(tree):
-                if not isinstance(root_name, str):
-                    continue
-                resolved_root_name = (
-                    root_name if bones.get(root_name) else merged_bone_name(root_name)
-                )
-                root_bone = bones.get(resolved_root_name)
-                if root_bone:
-                    collection.assign(root_bone)
-                for child_name in get_descendants(resolved_root_name):
-                    child_bone = bones.get(child_name)
-                    if child_bone:
-                        collection.assign(child_bone)
+        # The collection holds the bones the part moves; a weight of 0 only keeps an enclosing tree's weight off a bone.
+        for bone_name, weight in part_masks.get(part_name, {}).items():
+            bone = resolve_data_bone(arm_obj, bone_name) if weight > 0 else None
+            if bone is not None:
+                collection.assign(bone)
 
         bones_with_rot_ms = [
             entry.get("$value")

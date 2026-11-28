@@ -537,6 +537,7 @@ class DecalService:
                 self.session.raw_root,
                 DEFAULT_IMAGE_FORMAT,
                 self.session.raw_root,
+                material_json=resolved_path,
             )
             builder_identity = self._builder_cache_identity(
                 descriptor, data, conformal=conformal

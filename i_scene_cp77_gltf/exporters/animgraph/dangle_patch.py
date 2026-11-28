@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping
 from typing import Any
 
 from ...animation.domain.animgraph.constraint_tree import constraint_leaves
@@ -10,25 +10,22 @@ from ...animation.domain.animgraph.topology import (
     nested_values,
     state_machine_diagnostics,
 )
+from ...animation.model.animgraph.dangle import (
+    DANGLE_NODE_TYPE,
+    DRAG_FIELDS,
+    DRAG_NODE_TYPE,
+)
 from ...animation.model.animgraph.handles import normalized_source_handle
 from ...animation.model.animgraph.indices import transform_index
-from ...animation.model.animgraph.schema import registry, rtti
+from ...animation.model.animgraph.schema import rtti
 from ...assetio.animgraph_json import dumps, loads
 from ...assetio.atomic import atomic_write_text
 from ...assetio.handles import resolve_handle
-from ...assetio.headers import (
-    SUPPORTED_GAME_VERSION,
-    SUPPORTED_WKIT_JSON_VERSION,
-    SUPPORTED_WOLVENKIT_VERSION,
-    utc_timestamp,
-)
-from ...assetio.paths import archive_file_name_for
 from ...assetio.transform_values import encode_qs_transform
 from ...assetio.values import coerce_float, coerce_int
 from ...bartmoss.vehicle import STANDARD_GRAVITY
 from ...core.log import debug_exception, get_logger
 from ..common.errors import ExportError
-from .references import normalize_inline_first_references
 
 _LOG = get_logger(__name__)
 
@@ -166,7 +163,7 @@ def _shape_payload(shape: Any, template: Any = None) -> dict:
     return result
 
 
-def _patch_common_simulation(sim: MutableMapping[str, Any], node: Any) -> None:
+def _patch_common_simulation(sim: MutableMapping[str, Any], node: Any) -> bool:
     sim["alpha"] = coerce_float(_get(node, "alpha", 1.0), 1.0, unwrap=False)
     sim["rotateParentToLookAtDangle"] = int(
         bool(_get(node, "rotate_parent_to_look_at", True))
@@ -209,6 +206,7 @@ def _patch_common_simulation(sim: MutableMapping[str, Any], node: Any) -> None:
 
     existing_shapes = sim.get("collisionRoundedShapes")
     existing_shapes = existing_shapes if isinstance(existing_shapes, list) else []
+    shapes = _state_list(_get(node, "collision_shapes", ()))
     sim["collisionRoundedShapes"] = [
         _shape_payload(
             shape,
@@ -216,8 +214,9 @@ def _patch_common_simulation(sim: MutableMapping[str, Any], node: Any) -> None:
             if 0 <= shape.source_index < len(existing_shapes)
             else None,
         )
-        for index, shape in enumerate(_state_list(_get(node, "collision_shapes", ())))
+        for shape in shapes
     ]
+    return [shape.source_index for shape in shapes] != list(range(len(existing_shapes)))
 
 
 def _particle_payload(particle: Any, template: Any = None) -> dict:
@@ -334,6 +333,8 @@ def _constraint_entries(node: Any) -> list[tuple[str, str, Any]]:
             continue
         for particle in _state_list(_get(chain, "particles", ())):
             bone = str(_get(particle, "bone_name", "") or "")
+            if not bone:
+                continue
             for index, link in enumerate(
                 _state_list(_get(particle, "link_constraints", ()))
             ):
@@ -372,8 +373,8 @@ def _patch_dyng(
     sim: MutableMapping[str, Any],
     node: Any,
     data_by_handle: MutableMapping[str, dict],
-    next_handle: list[int],
-) -> None:
+    allocate,
+) -> bool:
     container = sim.get("particlesContainer")
     if not isinstance(container, dict):
         container = {"$type": "animDyngParticlesContainer"}
@@ -395,7 +396,12 @@ def _patch_dyng(
             raise AnimGraphPatchError(
                 "A Dyng source node cannot contain non-Dyng specialist chains"
             )
-        state_particles.extend(_state_list(_get(chain, "particles", ())))
+        # A particle waits in the editor until it has a bone.
+        state_particles.extend(
+            particle
+            for particle in _state_list(_get(chain, "particles", ()))
+            if str(_get(particle, "bone_name", "") or "")
+        )
     existing_particles = container.get("particles")
     existing_particles = (
         existing_particles if isinstance(existing_particles, list) else []
@@ -463,8 +469,7 @@ def _patch_dyng(
             existing_data.update(data)
             retained_paths.add(path)
         else:
-            handle = str(next_handle[0])
-            next_handle[0] += 1
+            handle = allocate()
             data = payload_functions[kind](particle_bone, item)
             new_constraints.append({"HandleId": handle, "Data": data})
             data_by_handle[handle] = data
@@ -509,8 +514,7 @@ def _patch_dyng(
         dyng = None
     if new_constraints or dyng is None:
         if not isinstance(dyng, dict) or dyng.get("$type") != "animDyngConstraintMulti":
-            handle = str(next_handle[0])
-            next_handle[0] += 1
+            handle = allocate()
             dyng = {
                 "$type": "animDyngConstraintMulti",
                 "innerConstraints": [dyng_wrapper] if dyng_wrapper else [],
@@ -518,6 +522,12 @@ def _patch_dyng(
             sim["dyngConstraint"] = {"HandleId": handle, "Data": dyng}
             data_by_handle[handle] = dyng
         dyng["innerConstraints"].extend(new_constraints)
+    return bool(
+        new_particles
+        or new_constraints
+        or removed_paths
+        or imported_indices - particles_by_index.keys()
+    )
 
 
 def _single_particle(node: Any, expected_solver: str) -> Any:
@@ -670,113 +680,6 @@ def _patch_pendulum(sim: MutableMapping[str, Any], node: Any) -> None:
     sim["invertedMass"] = 1.0 / mass
 
 
-def _remove_runtime_handles(root: Any, handles: Iterable[str]) -> None:
-    targets = {normalized_source_handle(handle) for handle in handles if str(handle)}
-    if not targets:
-        return
-    index, wrappers, _maximum = _build_handle_index(root)
-    replacements = {}
-    for handle in targets:
-        node = index.get(handle)
-        if not node or node.get("$type") not in {
-            "animAnimNode_Dangle",
-            "animAnimNode_Drag",
-        }:
-            raise AnimGraphPatchError(f"Cannot splice non-Dangle/Drag handle {handle}")
-        link = node.get("inputLink")
-        if not isinstance(link, dict) or link.get("$type") != "animPoseLink":
-            raise AnimGraphPatchError(f"HandleId {handle} has no pose input to splice")
-        replacements[handle] = link.get("node")
-
-    def bypass(reference):
-        visited = set()
-        while isinstance(reference, dict):
-            handle = str(reference.get("HandleId", reference.get("HandleRefId", "")))
-            if handle not in targets:
-                return reference
-            if handle in visited:
-                raise AnimGraphPatchError("Cannot delete a cyclic pose chain")
-            visited.add(handle)
-            reference = replacements[handle]
-        return reference
-
-    edits = []
-    for value in nested_values(root):
-        if not isinstance(value, dict):
-            continue
-        for key, item in value.items():
-            if isinstance(item, dict):
-                handle = str(item.get("HandleId", item.get("HandleRefId", "")))
-                if handle in targets:
-                    if value.get("$type") != "animPoseLink" or key != "node":
-                        raise AnimGraphPatchError(
-                            f"HandleId {handle} has a non-pose incoming reference"
-                        )
-                    edits.append((value, key, bypass(item)))
-            elif isinstance(item, list):
-                matching = [
-                    i
-                    for i, child in enumerate(item)
-                    if isinstance(child, dict)
-                    and str(child.get("HandleId", child.get("HandleRefId", "")))
-                    in targets
-                ]
-                if matching:
-                    owner_type = value.get("$type", "")
-                    is_membership = (
-                        key == "nodesToInit"
-                        and owner_type == "animAnimGraph"
-                        or key == "nodes"
-                        and "animAnimNode_Container"
-                        in registry.parent_chain(owner_type)
-                    )
-                    if not is_membership:
-                        raise AnimGraphPatchError(f"Cannot remove indexed {key} slots")
-                    edits.append(
-                        (
-                            value,
-                            key,
-                            [
-                                child
-                                for i, child in enumerate(item)
-                                if i not in matching
-                            ],
-                        )
-                    )
-    for owner, key, replacement in edits:
-        owner[key] = replacement
-    normalized = normalize_inline_first_references(root, list(wrappers.values()))[
-        "root"
-    ]
-    if normalized is not root:
-        root.clear()
-        root.update(normalized)
-
-
-def _rebuild_initialization(payload):
-    root = payload["Data"]["RootChunk"]
-    old_nodes = root.get("nodesToInit") or []
-    if not old_nodes:
-        return  # a graph without nodesToInit keeps none
-    index, wrappers, _maximum = _build_handle_index(payload)
-    handles = initialization_handles(root.get("rootNode"), index)
-    # Keep definitions in their ownership tree; the initialization list contains references.
-    definitions = {
-        str(item["HandleId"]): item
-        for item in old_nodes
-        if isinstance(item, dict) and "HandleId" in item
-    }
-    root["nodesToInit"] = [
-        definitions.get(handle, {"HandleRefId": handle}) for handle in handles
-    ]
-    normalized = normalize_inline_first_references(payload, list(wrappers.values()))[
-        "root"
-    ]
-    if normalized is not payload:
-        payload.clear()
-        payload.update(normalized)
-
-
 def _solver_for_node(node: Any) -> str:
     chains = _state_list(_get(node, "chains", ()))
     return str(_get(chains[0], "solver", "DYNG")) if chains else "DYNG"
@@ -801,13 +704,11 @@ def _mapped_source_handles(
 
 
 def _patch_dangle_nodes(
-    state: Any, data_by_handle: MutableMapping[str, dict], next_handle: list[int]
-) -> int:
+    state: Any, data_by_handle: MutableMapping[str, dict], allocate
+) -> bool:
     nodes = _state_list(_get(state, "dangle_nodes", ()))
-    mapped = _mapped_source_handles(
-        state, "DANGLE", "animAnimNode_Dangle", data_by_handle
-    )
-    patched = 0
+    mapped = _mapped_source_handles(state, "DANGLE", DANGLE_NODE_TYPE, data_by_handle)
+    reshaped = False
     for index, node in enumerate(nodes):
         if _get(node, "source_identity_version", 0) != 1:
             raise AnimGraphPatchError(
@@ -816,7 +717,7 @@ def _patch_dangle_nodes(
         handle = mapped.get(index, "")
         if (
             handle not in data_by_handle
-            or data_by_handle.get(handle, {}).get("$type") != "animAnimNode_Dangle"
+            or data_by_handle.get(handle, {}).get("$type") != DANGLE_NODE_TYPE
         ):
             raise AnimGraphPatchError(
                 "Cannot export a new or unmapped Dangle without a pose-chain connection"
@@ -836,31 +737,29 @@ def _patch_dangle_nodes(
                 f"Dangle HandleId {handle} changed solver from {source_type or '<unknown>'} "
                 f"to {expected_type or solver}; change the runtime node type in Graph View first"
             )
-        _patch_common_simulation(sim, node)
+        reshaped = _patch_common_simulation(sim, node) or reshaped
         if solver == "DYNG":
-            _patch_dyng(sim, node, data_by_handle, next_handle)
+            reshaped = _patch_dyng(sim, node, data_by_handle, allocate) or reshaped
         elif solver == "PBD":
             _patch_pbd(sim, node)
         elif solver == "SPRING":
             _patch_spring(sim, node)
         elif solver == "PENDULUM":
             _patch_pendulum(sim, node)
-        patched += 1
-    return patched
+    return reshaped
 
 
 def _patch_drag_nodes(
     state: Any,
     data_by_handle: MutableMapping[str, dict],
-) -> int:
+) -> None:
     nodes = _state_list(_get(state, "drag_nodes", ()))
-    mapped = _mapped_source_handles(state, "DRAG", "animAnimNode_Drag", data_by_handle)
-    patched = 0
+    mapped = _mapped_source_handles(state, "DRAG", DRAG_NODE_TYPE, data_by_handle)
     for index, node in enumerate(nodes):
         handle = mapped.get(index, "")
         if (
             handle not in data_by_handle
-            or data_by_handle.get(handle, {}).get("$type") != "animAnimNode_Drag"
+            or data_by_handle.get(handle, {}).get("$type") != DRAG_NODE_TYPE
         ):
             raise AnimGraphPatchError(
                 "Cannot export a new or unmapped Drag without a pose-chain connection"
@@ -896,55 +795,16 @@ def _patch_drag_nodes(
         raw["timeInStep"] = coerce_float(
             _get(node, "time_in_step", 0.1), 0.1, unwrap=False
         )
-        patched += 1
-    return patched
 
 
-def patch_wolvenkit_payload(
-    payload: dict,
-    state: Any,
-    *,
-    export_path: str = "",
-    update_header: bool = True,
-    removed_handles: Iterable[str] = (),
-) -> dict:
-    root = ((payload or {}).get("Data") or {}).get("RootChunk") or {}
-    if not isinstance(root, dict) or root.get("$type") != "animAnimGraph":
-        raise AnimGraphPatchError("Expected Data.RootChunk.$type == animAnimGraph")
-    original_payload = payload
-    payload = loads(dumps(payload, indent=None))
-    _remove_runtime_handles(payload, removed_handles)
-    data_by_handle, _wrappers, maximum_handle = _build_handle_index(payload)
-    next_handle = [maximum_handle + 1]
-    _patch_dangle_nodes(state, data_by_handle, next_handle)
+def patch_editor_nodes(state: Any, runtime_nodes: Mapping[str, dict], allocate) -> bool:
+    """Write the Dangle editor's values into the Dangle and Drag nodes' game data, and say whether that added or removed particles, constraints or shapes"""
+    data_by_handle, _wrappers, _maximum = _build_handle_index(
+        [{"HandleId": handle, "Data": data} for handle, data in runtime_nodes.items()]
+    )
+    reshaped = _patch_dangle_nodes(state, data_by_handle, allocate)
     _patch_drag_nodes(state, data_by_handle)
-    _rebuild_initialization(payload)
-    validation = validate_payload(payload)
-    if validation["errors"]:
-        raise AnimGraphPatchError("; ".join(validation["errors"]))
-
-    header = payload.setdefault("Header", {})
-    if not isinstance(header, dict):
-        header = {}
-        payload["Header"] = header
-    header.setdefault("WolvenKitVersion", SUPPORTED_WOLVENKIT_VERSION)
-    header.setdefault("WKitJsonVersion", SUPPORTED_WKIT_JSON_VERSION)
-    header.setdefault("GameVersion", SUPPORTED_GAME_VERSION)
-    header["DataType"] = "CR2W"
-    if update_header:
-        header["ExportedDateTime"] = utc_timestamp()
-        if export_path:
-            header["ArchiveFileName"] = archive_file_name_for(
-                header.get("ArchiveFileName", ""), export_path
-            )
-    payload.setdefault("Data", {}).setdefault("EmbeddedFiles", [])
-    original_payload.clear()
-    original_payload.update(payload)
-    return original_payload
-
-
-def strip_private_export_metadata(payload: dict) -> dict:
-    return payload
+    return reshaped
 
 
 def validate_payload(payload: dict) -> dict:
@@ -970,9 +830,9 @@ def validate_payload(payload: dict) -> dict:
         if "HandleRefId" in value:
             refs.append(str(value["HandleRefId"]))
         node_type = value.get("$type")
-        if node_type == "animAnimNode_Dangle":
+        if node_type == DANGLE_NODE_TYPE:
             dangle_count += 1
-        elif node_type == "animAnimNode_Drag":
+        elif node_type == DRAG_NODE_TYPE:
             drag_count += 1
     for handle, count in handles.items():
         if count != 1:
@@ -1031,6 +891,6 @@ def dumps_pretty(payload: dict) -> str:
 
 
 def write_json(filepath: str, payload: dict) -> str:
-    text = dumps_pretty(strip_private_export_metadata(payload))
+    text = dumps_pretty(payload)
     atomic_write_text(filepath, text)
     return text

@@ -170,8 +170,11 @@ def _remap_trees(trees, bones: _BoneMap) -> list[tuple[str, dict]]:
             tree["subtreesToChange"] = [subtree for _name, subtree in nested]
             result.append((source, tree))
             continue
+        nested_roots = {nested_source for nested_source, _subtree in nested}
         replacements = []
         for child in _surviving_tops(source, bones):
+            if child in nested_roots:
+                continue
             replacement = copy.deepcopy(tree)
             replacement["rootBone"] = cname_entry(
                 bones.name(child), tree.get("rootBone")
@@ -208,24 +211,6 @@ def _renamed_entries(entries, bones: _BoneMap, key: str | None = None) -> list:
     return kept
 
 
-def _remapped_indices(values, bones: _BoneMap, key: str | None = None) -> list:
-    kept = []
-    for entry in values:
-        index = entry.get(key) if key and isinstance(entry, dict) else entry
-        if not isinstance(index, int):
-            kept.append(entry)
-            continue
-        exported = bones.export_index.get(index)
-        if exported is None:
-            continue
-        if key:
-            entry[key] = exported
-            kept.append(entry)
-        else:
-            kept.append(exported)
-    return kept
-
-
 def _remap_part(part: dict, bones: _BoneMap) -> None:
     if isinstance(part.get("singleBones"), list):
         part["singleBones"] = _renamed_entries(part["singleBones"], bones, "bone")
@@ -237,10 +222,6 @@ def _remap_part(part: dict, bones: _BoneMap) -> None:
         part["bonesWithRotationInModelSpace"] = _renamed_entries(
             part["bonesWithRotationInModelSpace"], bones
         )
-    if isinstance(part.get("mask"), list):
-        part["mask"] = _remapped_indices(part["mask"], bones, "index")
-    if isinstance(part.get("maskRotMS"), list):
-        part["maskRotMS"] = _remapped_indices(part["maskRotMS"], bones)
 
 
 def _remap_animated_flags(root: dict, source_indices) -> None:

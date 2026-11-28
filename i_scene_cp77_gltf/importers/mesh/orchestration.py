@@ -4,7 +4,6 @@ import os
 import time
 
 import bpy
-import numpy as np
 
 from ...assetio.documents import DocumentSession, FileIdentity
 from ...assetio.paths import (
@@ -18,9 +17,14 @@ from ...blender import selection
 from ...blender.context import BlenderContextSnapshot, safe_mode_switch
 from ...blender.identity import rna_identity, rna_is_live
 from ...blender.mesh import (
+    TANGENT_SIGN_ATTRIBUTE,
     ensure_color_attribute_alias,
     refresh_tangent_sign_attributes,
     set_constant_float_attribute,
+)
+from ...blender.mesh_appearances import (
+    MATERIALS_NOT_BUILT_KEY,
+    record_json_appearances,
 )
 from ...blender.transactions import (
     DatablockImportTransaction,
@@ -67,12 +71,9 @@ from ..common.results import ImportResult, summarize_messages, unique_messages
 from ..rig.gltf import import_gltf_rig
 from .appearances import create_mesh_appearance_variants
 from .decal_receivers import bind_mesh_decals
-from .document import decode_mesh_glb
 from .scene import (
     ensure_metalbase_vertex_rm_attribute,
-    ensure_source_frame_attributes,
     import_mesh_glb,
-    source_frame_attributes_available,
 )
 from .terrain_uv import apply_terrain_generated_uvs
 
@@ -80,9 +81,8 @@ _LOG = get_logger(__name__)
 
 
 MATERIAL_PREPARATION_VERSION = 9
-_WINDOW_PARALLAX_VERTICAL_THRESHOLD = 0.5
 
-_WINDOW_PARALLAX_SOURCE_FRAME_TEMPLATES = frozenset(
+_WINDOW_PARALLAX_TEMPLATES = frozenset(
     backslash_depot_key(path)
     for path in (
         "base\\materials\\window_parallax_interior.mt",
@@ -92,24 +92,22 @@ _WINDOW_PARALLAX_SOURCE_FRAME_TEMPLATES = frozenset(
 )
 
 
-def _material_requires_source_frame(material):
-    if material is None:
-        return False
-    return (
+def _is_window_parallax(material):
+    return material is not None and (
         backslash_depot_key(material.get("MaterialTemplate", ""))
-        in _WINDOW_PARALLAX_SOURCE_FRAME_TEMPLATES
+        in _WINDOW_PARALLAX_TEMPLATES
     )
 
 
-def _object_requires_source_frame(obj):
+def _ensure_tangent_signs(obj):
+    """Store the export's tangent signs on a window parallax mesh that has none"""
     mesh = getattr(obj, "data", None)
-    if mesh is None:
-        return False
-    return any(
-        _material_requires_source_frame(material)
-        for material in mesh.materials
-        if material is not None
-    )
+    if (
+        mesh is not None
+        and mesh.attributes.get(TANGENT_SIGN_ATTRIBUTE) is None
+        and any(_is_window_parallax(material) for material in mesh.materials)
+    ):
+        refresh_tangent_sign_attributes(mesh)
 
 
 def _material_flag(material, name):
@@ -189,118 +187,6 @@ def _apply_object_shadow_policy(obj, materials):
     return ""
 
 
-def _sign_counts(values):
-    values = np.asarray(values, dtype=np.float32).reshape(-1)
-    return (
-        int(np.count_nonzero(values < -1.0e-5)),
-        int(np.count_nonzero(np.abs(values) <= 1.0e-5)),
-        int(np.count_nonzero(values > 1.0e-5)),
-    )
-
-
-def _window_parallax_signs_from_local_up(submesh):
-    tangents = submesh.tangents
-    normals = submesh.normals
-    if tangents is None or normals is None or len(normals) != len(tangents):
-        return None, np.zeros(0, dtype=bool)
-
-    decoded = np.ascontiguousarray(tangents[:, 3], dtype=np.float32)
-    cross = np.cross(
-        np.asarray(normals, dtype=np.float64),
-        np.asarray(tangents[:, :3], dtype=np.float64),
-    )
-    length = np.linalg.norm(cross, axis=1)
-    vertical_component = np.zeros(len(decoded), dtype=np.float64)
-    finite = np.isfinite(length) & (length > 1.0e-8)
-    vertical_component[finite] = cross[finite, 2] / length[finite]
-    vertical = (
-        finite
-        & np.isfinite(vertical_component)
-        & (np.abs(vertical_component) > _WINDOW_PARALLAX_VERTICAL_THRESHOLD)
-    )
-
-    result = decoded.copy()
-    result[vertical] = np.where(vertical_component[vertical] > 0.0, -1.0, 1.0)
-    return result, vertical
-
-
-def _debug_window_source_frame(obj, submesh):
-    if not _LOG.isEnabledFor(logging.DEBUG) or submesh.tangents is None:
-        return
-    try:
-        decoded = np.asarray(submesh.tangents[:, 3], dtype=np.float32)
-        parallax, vertical = _window_parallax_signs_from_local_up(submesh)
-        if parallax is None:
-            parallax = decoded
-            vertical = np.zeros(len(decoded), dtype=bool)
-
-        adjusted = vertical & (np.sign(decoded) != np.sign(parallax))
-        if submesh.normals is not None and len(submesh.normals) == len(
-            submesh.tangents
-        ):
-            normals = np.asarray(submesh.normals, dtype=np.float64)
-            tangents = np.asarray(submesh.tangents[:, :3], dtype=np.float64)
-            cross = np.cross(normals, tangents)
-            basis_y_before = -cross * decoded[:, None]
-            basis_y_after = -cross * parallax[:, None]
-            y_down_before = int(
-                np.count_nonzero(vertical & (basis_y_before[:, 2] < -1.0e-5))
-            )
-            y_down_after = int(
-                np.count_nonzero(vertical & (basis_y_after[:, 2] < -1.0e-5))
-            )
-        else:
-            y_down_before = 0
-            y_down_after = 0
-
-        linear = np.asarray(submesh.node_matrix_red[:3, :3], dtype=np.float64)
-        scale = np.linalg.norm(linear, axis=0)
-        _LOG.debug(
-            "Window source frame %s: vertices=%d decoded_sign[-/0/+]=%s "
-            "parallax_sign[-/0/+]=%s vertical=%d/%d adjusted=%d "
-            "basis_y_down=%d->%d node_det=%.6f node_scale=(%.6f, %.6f, %.6f)",
-            getattr(obj, "name", "<unnamed>"),
-            len(decoded),
-            _sign_counts(decoded),
-            _sign_counts(parallax),
-            int(np.count_nonzero(vertical)),
-            len(decoded),
-            int(np.count_nonzero(adjusted)),
-            y_down_before,
-            y_down_after,
-            float(np.linalg.det(linear)),
-            float(scale[0]),
-            float(scale[1]),
-            float(scale[2]),
-        )
-    except Exception:
-        debug_exception(
-            _LOG,
-            "Window source-frame diagnostics failed for %s",
-            getattr(obj, "name", "<unnamed>"),
-        )
-
-
-def _ensure_required_source_frame(obj, submesh):
-    if not _object_requires_source_frame(obj):
-        return False
-    mesh = obj.data
-    if source_frame_attributes_available(mesh):
-        _debug_window_source_frame(obj, submesh)
-        return True
-    if ensure_source_frame_attributes(mesh, submesh):
-        _debug_window_source_frame(obj, submesh)
-        return True
-    refresh_tangent_sign_attributes(mesh)
-    _debug_window_source_frame(obj, submesh)
-    _LOG.warning(
-        "Source tangent frame unavailable for window parallax submesh %s; "
-        "using generated tangent fallback",
-        getattr(obj, "name", "<unnamed>"),
-    )
-    return False
-
-
 def _record_timing(timing, phase, started):
     if timing is None:
         return
@@ -362,7 +248,7 @@ def resolve_direct_animation_target(context, explicit_target=None):
 
 
 def _try_direct_animation_import(
-    filepath, context, animation_target, import_tracks, verbose
+    filepath, context, animation_target, verbose, keep_clip_length=True
 ):
     target = (
         None
@@ -384,8 +270,8 @@ def _try_direct_animation_import(
     return import_anims_glb_to_armature(
         filepath,
         target,
-        import_tracks=import_tracks,
         verbose=verbose,
+        keep_clip_length=keep_clip_length,
     )
 
 
@@ -494,6 +380,7 @@ def import_mats(
         DepotPath,
         str(image_format),
         BasePath,
+        material_json=BasePath + ".Material.json",
     )
 
     objects = direct_result["objects"]
@@ -631,7 +518,7 @@ def import_mats(
             warnings.append(shadow_warning)
         if needs_metalbase_vertex_rm:
             ensure_metalbase_vertex_rm_attribute(mesh)
-        _ensure_required_source_frame(obj, submesh)
+        _ensure_tangent_signs(obj)
         bind_skin_materials_for_object(obj, armature)
         attached_folded = {name.casefold() for name in attached if name}
         for name in raw_names:
@@ -699,7 +586,7 @@ def _resolved_depot_path(depot_path, prefs, remap_depot, verbose):
         depot_path = prefs.depotfolder_path
         if verbose:
             _LOG.debug("Resolved depot path: %s", depot_path)
-    if depot_path is None:
+    if depot_path is None or not str(depot_path).strip():
         return None
     return str(depot_path).replace("\\", os.sep)
 
@@ -1020,6 +907,7 @@ def ensure_collection_material_coverage(
                 depot_path,
                 str(image_format),
                 base_path,
+                material_json=base_path + ".Material.json",
             )
             for name in _unique_names(
                 name for names in plan for name in names if name in records
@@ -1056,7 +944,6 @@ def ensure_collection_material_coverage(
 
     appended = 0
     unprepared = []
-    source_frame_targets = []
     assignment_started = time.perf_counter()
     track_collection_state(
         collection,
@@ -1092,41 +979,7 @@ def ensure_collection_material_coverage(
         if shadow_warning:
             _LOG.warning("%s", shadow_warning)
             material_warnings.append(shadow_warning)
-        if _object_requires_source_frame(obj) and not source_frame_attributes_available(
-            obj.data
-        ):
-            source_frame_targets.append((int(index), obj))
-
-    if source_frame_targets:
-        try:
-            decoded = decode_mesh_glb(
-                filepath,
-                restore_red_uvs=True,
-                build_binding=False,
-                import_garment_support=False,
-            )
-            decoded_by_index = {
-                submesh_index_from_name(submesh.name, fallback_index): submesh
-                for fallback_index, submesh in enumerate(decoded.submeshes)
-            }
-            for index, obj in source_frame_targets:
-                submesh = decoded_by_index.get(index)
-                if submesh is None or not ensure_source_frame_attributes(
-                    obj.data, submesh
-                ):
-                    refresh_tangent_sign_attributes(obj.data)
-                    _LOG.warning(
-                        "Source tangent frame unavailable for window parallax "
-                        "submesh %s",
-                        getattr(obj, "name", "<unnamed>"),
-                    )
-        except Exception as exc:
-            _LOG.warning(
-                "Failed to restore window parallax source tangent frame for %s: %s",
-                os.path.basename(filepath),
-                exc,
-                exc_info=True,
-            )
+        _ensure_tangent_signs(obj)
     _record_timing(timing, "material_assignment", assignment_started)
 
     vehicle_dirt_updated = appended and any(
@@ -1148,7 +1001,7 @@ def ensure_collection_material_coverage(
     if not appearances and "ALL" not in stored_requests:
         stored_requests.append("ALL")
 
-    collection["cp77_json_apps"] = json.dumps(json_apps)
+    record_json_appearances(collection.all_objects, json_apps)
     collection["cp77_material_preparation_version"] = MATERIAL_PREPARATION_VERSION
     collection["cp77_material_requested_appearances"] = json.dumps(
         stored_requests,
@@ -1194,8 +1047,8 @@ def import_cyberpunk_glb(
     hide_armatures = options.hide_armatures
     import_garmentsupport = options.import_garmentsupport
     appearances = options.appearances
-    import_tracks = options.import_tracks
     animation_target = options.animation_target
+    keep_clip_length = options.keep_clip_length
     content_kind = options.content_kind
     bulk_import = options.bulk_import
     collection_name = options.collection_name
@@ -1312,8 +1165,8 @@ def import_cyberpunk_glb(
                         file_path,
                         context,
                         animation_target,
-                        import_tracks,
                         detailed_logging,
+                        keep_clip_length,
                     )
                     error_messages.extend(animation_result.get("warnings", ()))
                     imported_results.append(animation_result)
@@ -1356,27 +1209,29 @@ def import_cyberpunk_glb(
                     mats = []
                     has_material_json = False
                     material_names_by_submesh = None
-                    if with_materials or is_terrain or appearance_variants:
-                        material_json_started = time.perf_counter()
-                        try:
-                            (
-                                depot_path,
-                                json_apps,
-                                mats,
-                                has_material_json,
-                                source_revision,
-                            ) = _load_material_json(
-                                current_file_base_path,
-                                error_messages,
-                                materials,
-                            )
-                        finally:
-                            _record_timing(
-                                timing,
-                                "material_json",
-                                material_json_started,
-                            )
-                    if has_material_json:
+                    # Read whenever it's there: it names the appearances even when its materials aren't built.
+                    material_json_started = time.perf_counter()
+                    try:
+                        (
+                            depot_path,
+                            json_apps,
+                            mats,
+                            has_material_json,
+                            source_revision,
+                        ) = _load_material_json(
+                            current_file_base_path,
+                            error_messages,
+                            materials,
+                        )
+                    finally:
+                        _record_timing(
+                            timing,
+                            "material_json",
+                            material_json_started,
+                        )
+                    if has_material_json and (
+                        with_materials or is_terrain or appearance_variants
+                    ):
                         material_plan_started = time.perf_counter()
                         try:
                             (
@@ -1412,8 +1267,8 @@ def import_cyberpunk_glb(
                                 _LOG.warning("%s", message)
                                 error_messages.append(message)
                         else:
-                            result["collection"]["cp77_json_apps"] = json.dumps(
-                                json_apps
+                            record_json_appearances(
+                                result["collection"].all_objects, json_apps
                             )
                             valid_names = {
                                 name
@@ -1506,6 +1361,14 @@ def import_cyberpunk_glb(
                                         revision=source_revision,
                                     )
 
+                    if not with_materials:
+                        # The mesh lists its Material.json's appearances; their materials wait for Build Materials.
+                        if has_material_json:
+                            record_json_appearances(
+                                result["collection"].all_objects, json_apps
+                            )
+                        result["collection"][MATERIALS_NOT_BUILT_KEY] = True
+
                     if appearance_variants:
                         error_messages.extend(
                             warning
@@ -1531,8 +1394,8 @@ def import_cyberpunk_glb(
                             file_path,
                             context,
                             result.get("armature") or animation_target,
-                            import_tracks,
                             detailed_logging,
+                            keep_clip_length,
                         )
                         error_messages.extend(animation_result.get("warnings", ()))
                         imported_results.append(animation_result)

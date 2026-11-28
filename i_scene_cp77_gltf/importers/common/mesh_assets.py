@@ -11,10 +11,20 @@ from functools import lru_cache
 import bpy
 
 from ...assetio.catalog import ResourceKind
-from ...assetio.paths import local_path_key, material_sidecar_path
+from ...assetio.paths import (
+    absolute_local_path_key,
+    local_path_key,
+    material_sidecar_path,
+)
 from ...assetio.values import json_array
 from ...blender.collections import preserve_world_parent, remap_copied_object_references
 from ...blender.identity import authored_material_name, rna_is_live
+from ...blender.mesh_appearances import (
+    MATERIALS_NOT_BUILT_KEY,
+    json_appearances,
+    materials_built,
+)
+from ...blender.mesh_source import mesh_source
 from ...blender.naming import fit_id_name
 from ...blender.transactions import (
     current_import_transaction,
@@ -70,7 +80,6 @@ APPEARANCE_ASSIGNMENT_VERSION = 5
 _MATERIAL_JSON_PREFETCH_WINDOW = 96
 _MATERIAL_JSON_PREFETCH_WORKERS = 4
 
-_JSON_APPS_CACHE = {}
 
 
 _DATA_COLLECTION_BY_OBJECT_TYPE = {
@@ -94,10 +103,6 @@ def _copy_object_for_transaction(source_obj, *, copy_data=True):
         track_created_datablock(collection_name, copied_data)
     obj.data = copied_data
     return obj
-
-
-def clear_submesh_index_cache():
-    _JSON_APPS_CACHE.clear()
 
 
 def _appearance_name(mesh_appearance):
@@ -391,32 +396,6 @@ class _MasterArmaturePreparation:
             self.by_signature,
             source_armatures=sources,
         )
-
-
-def _json_apps_for_collection(collection, mesh_key):
-    json_apps_raw = collection.get("cp77_json_apps")
-    if not json_apps_raw:
-        _LOG.debug("No Material.json metadata on mesh master %s", mesh_key)
-        return None
-
-    cache_key = collection.as_pointer()
-    cached = _JSON_APPS_CACHE.get(cache_key)
-    if cached is not None and cached[0] == json_apps_raw:
-        return cached[1]
-
-    try:
-        json_apps = json.loads(json_apps_raw)
-    except json.JSONDecodeError:
-        _LOG.warning(
-            "Invalid Material.json metadata on mesh master %s", mesh_key, exc_info=True
-        )
-        return None
-    if not json_apps:
-        _LOG.debug("No Material.json metadata on mesh master %s", mesh_key)
-        return json_apps
-
-    _JSON_APPS_CACHE[cache_key] = (json_apps_raw, json_apps)
-    return json_apps
 
 
 def _blender_material_name(material):
@@ -944,6 +923,8 @@ def ensure_appearance_variants(
         new_coll["meshPath"] = mesh_key
         new_coll["appearance"] = app
         new_coll["sourcePath"] = source_key
+        if not materials_built(master_coll):
+            new_coll[MATERIALS_NOT_BUILT_KEY] = True
         link_collection_once(Masters, new_coll)
         if source_objects is None:
             source_objects = tuple(master_coll.all_objects)
@@ -1030,7 +1011,6 @@ class _MeshDecodePrefetcher:
             meshpath,
             restore_red_uvs=True,
             build_binding=True,
-            import_garment_support=False,
         )
         return source_key, mesh_data, time.perf_counter() - started
 
@@ -1368,7 +1348,7 @@ def _reuse_master(
                 f"{mesh_key}: "
                 + ", ".join(f"{index}:{name}" for index, name in unprepared_materials)
             )
-    json_apps = _json_apps_for_collection(existing_master, mesh_key)
+    json_apps = json_appearances(existing_master)
     variant_started = time.perf_counter()
     ensure_appearance_variants(
         masters,
@@ -1602,7 +1582,6 @@ def meshes_from_mesheswapps(
                         remap_depot=props.remap_depot,
                         import_garmentsupport=False,
                         appearances=tuple(apps or ()),
-                        import_tracks=False,
                         bulk_import=True,
                         collection_name=groupname,
                         select_objects=False,
@@ -1676,7 +1655,7 @@ def meshes_from_mesheswapps(
                     + time.perf_counter()
                     - source_finalize_started
                 )
-                json_apps = _json_apps_for_collection(move_coll, mesh_key)
+                json_apps = json_appearances(move_coll)
                 variant_started = time.perf_counter()
                 ensure_appearance_variants(
                     Masters,
@@ -1946,3 +1925,80 @@ def meshes_from_mesheswapps(
             except Exception:
                 debug_exception(_LOG, "Bulk mesh diagnostics failed")
     return tuple(dict.fromkeys(failures))
+
+
+def build_appearance_material(collection, obj, row):
+    """The game material an appearance gives obj's submesh, built through its master's appearance variant"""
+    masters = bpy.data.collections.get("MasterInstances")
+    source = mesh_source(obj)
+    master = None
+    if masters is not None and source is not None and source.glb_path:
+        key = absolute_local_path_key(source.glb_path)
+        master = next(
+            (
+                child
+                for child in masters.children
+                # Variants are named master@appearance.
+                if "@" not in child.name
+                and absolute_local_path_key(str(child.get("sourcePath", ""))) == key
+            ),
+            None,
+        )
+    if master is not None:
+        json_apps = json_appearances(master)
+        if row.appearance in json_apps:
+            variant = ensure_appearance_variants(
+                masters,
+                master,
+                master.get("meshPath", ""),
+                master.get("sourcePath", ""),
+                [row.appearance],
+                json_apps,
+            ).get(row.appearance)
+            index = submesh_index_for_object(obj)
+            match = next(
+                (
+                    other
+                    for other in (variant.all_objects if variant is not None else ())
+                    if other.type == "MESH"
+                    and submesh_index_for_object(other) == index
+                    and other.material_slots
+                ),
+                None,
+            )
+            if match is not None and match.material_slots[0].material is not None:
+                return match.material_slots[0].material
+    # A master imported without materials, or a mesh imported on its own with no master, gets the appearance's
+    # materials from its Material.json; the submesh then takes the one its row names from that mesh's own materials.
+    # A material elsewhere of the same name is never taken.
+    holder = master if master is not None else collection
+    if holder is None:
+        return None
+    glb_path = (
+        source.glb_path
+        if source is not None and source.glb_path
+        else str(holder.get("sourcePath", "") or "")
+    )
+    if not glb_path:
+        return None
+    ensure_collection_material_coverage(holder, glb_path, [row.appearance])
+    index = submesh_index_for_object(obj)
+    owner = next(
+        (
+            other
+            for other in holder.all_objects
+            if other.type == "MESH"
+            and other.data is not None
+            and submesh_index_for_object(other) == index
+        ),
+        obj,
+    )
+    return next(
+        (
+            material
+            for material in owner.data.materials
+            if material is not None
+            and authored_material_name(material) == row.material_name
+        ),
+        None,
+    )

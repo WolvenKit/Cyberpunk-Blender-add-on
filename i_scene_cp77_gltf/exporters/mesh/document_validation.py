@@ -22,7 +22,7 @@ from ...gltf.nodes import node_reference
 from .errors import DirectMeshExportError
 
 
-def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
+def validate_direct_mesh_document(document: dict, binary: bytes, *, labels=()) -> dict:
     """Check the emitted document against the constraints direct_mesh_import enforces"""
     if "materials" in document:
         raise DirectMeshExportError(
@@ -153,18 +153,22 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
             )
 
     for mesh_index, mesh in enumerate(meshes):
+        # The object the mesh came from, else the mesh's own name.
+        where = repr(
+            labels[mesh_index]
+            if mesh_index < len(labels)
+            else mesh.get("name", f"meshes[{mesh_index}]")
+        )
         primitives = mesh.get("primitives") or ()
         if len(primitives) != 1:
-            raise DirectMeshExportError(
-                f"meshes[{mesh_index}] must contain exactly one primitive."
-            )
+            raise DirectMeshExportError(f"{where} must contain exactly one primitive.")
         primitive = primitives[0]
         attributes = primitive.get("attributes") or {}
         try:
             validate_primitive_accessors(accessors, primitive)
             validate_wolvenkit_channels(attributes)
         except ValueError as error:
-            raise DirectMeshExportError(f"meshes[{mesh_index}]: {error}") from error
+            raise DirectMeshExportError(f"{where}: {error}") from error
         vertex_count = accessors[attributes["POSITION"]]["count"]
 
         joint_blocks = tuple(
@@ -175,43 +179,41 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
         )
         if joint_blocks != weight_blocks:
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] JOINTS/WEIGHTS blocks are not paired."
+                f"{where} JOINTS/WEIGHTS blocks are not paired."
             )
         if joint_blocks and joint_blocks != tuple(range(len(joint_blocks))):
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] skinning blocks are not contiguous from zero."
+                f"{where} skinning blocks are not contiguous from zero."
             )
         if joint_blocks and not joint_count:
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] carries skinning data without a skin."
+                f"{where} carries skinning data without a skin."
             )
         for block in joint_blocks:
             accessor = accessors[int(attributes[JOINT_ATTRIBUTES[block]])]
             bounds = accessor.get("max")
             if bounds is None:
                 raise DirectMeshExportError(
-                    f"meshes[{mesh_index}] {JOINT_ATTRIBUTES[block]} has no bounds to verify."
+                    f"{where} {JOINT_ATTRIBUTES[block]} has no bounds to verify."
                 )
             if int(max(bounds)) >= joint_count:
                 raise DirectMeshExportError(
-                    f"meshes[{mesh_index}] {JOINT_ATTRIBUTES[block]} references joint "
+                    f"{where} {JOINT_ATTRIBUTES[block]} references joint "
                     f"{int(max(bounds))} outside the {joint_count}-joint skin."
                 )
 
         indices = primitive.get("indices")
         if indices is None:
-            raise DirectMeshExportError(f"meshes[{mesh_index}] is not indexed.")
+            raise DirectMeshExportError(f"{where} is not indexed.")
         if (
             not 0 <= int(indices) < len(accessors)
             or accessors[int(indices)].get("type") != "SCALAR"
         ):
-            raise DirectMeshExportError(
-                f"meshes[{mesh_index}] has an invalid index accessor."
-            )
+            raise DirectMeshExportError(f"{where} has an invalid index accessor.")
         index_count = int(accessors[int(indices)].get("count", 0))
         if index_count % 3:
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] index count is not divisible by three."
+                f"{where} index count is not divisible by three."
             )
         try:
             validate_mesh_arrays(
@@ -220,10 +222,10 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
                 joint_count=joint_count,
             )
         except ValueError as error:
-            raise DirectMeshExportError(f"meshes[{mesh_index}]: {error}") from error
+            raise DirectMeshExportError(f"{where}: {error}") from error
         if "material" in primitive:
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] contains a glTF material reference; "
+                f"{where} contains a glTF material reference; "
                 "CP77 material assignments must be stored in mesh.extras.materialNames."
             )
 
@@ -231,7 +233,7 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
         names = (mesh.get("extras") or {}).get("targetNames") or ()
         if targets and len(names) != len(targets):
             raise DirectMeshExportError(
-                f"meshes[{mesh_index}] targetNames disagree with its morph target count."
+                f"{where} targetNames disagree with its morph target count."
             )
         for target_index, target in enumerate(targets):
             # GarmentSupport may carry positions alone, as WolvenKit writes it.
@@ -248,7 +250,7 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
                     accessors
                 ):
                     raise DirectMeshExportError(
-                        f"meshes[{mesh_index}] target {target_index} has no valid {semantic} delta accessor."
+                        f"{where} target {target_index} has no valid {semantic} delta accessor."
                     )
                 layout = accessors[int(target_accessor)]
                 if (
@@ -257,12 +259,12 @@ def validate_direct_mesh_document(document: dict, binary: bytes) -> dict:
                     or int(layout.get("count", -1)) != vertex_count
                 ):
                     raise DirectMeshExportError(
-                        f"meshes[{mesh_index}] target {target_index} {semantic} layout disagrees with its base vertices."
+                        f"{where} target {target_index} {semantic} layout disagrees with its base vertices."
                     )
                 target_values = array_for(target_accessor)
                 if not np.all(np.isfinite(target_values)):
                     raise DirectMeshExportError(
-                        f"meshes[{mesh_index}] target {target_index} has non-finite {semantic} deltas."
+                        f"{where} target {target_index} has non-finite {semantic} deltas."
                     )
 
     mesh_nodes = [node for node in nodes if "mesh" in node]

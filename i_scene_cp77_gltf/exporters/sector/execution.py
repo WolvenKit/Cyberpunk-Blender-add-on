@@ -5,7 +5,11 @@ from ...assetio.archive_xl import archive_xl_document, serialize_archive_xl
 from ...assetio.atomic import atomic_write_many
 from ...assetio.documents import DocumentSession
 from ...assetio.json_style import JsonStyle, styled_dumps
-from ...assetio.paths import depot_path_key
+from ...assetio.paths import (
+    ARCHIVE_XL_PATH_LIMIT,
+    archive_xl_path_too_long,
+    depot_path_key,
+)
 from ...assetio.project_layout import cpmodproj_layout
 from ...assetio.streaming_block import streaming_block_document
 from ...blender.operator_results import OperationResult
@@ -115,6 +119,11 @@ def _export(scene, filename, use_yaml, include_heightfields):
     if written:
         # One block lists the sectors this export writes; files of new sectors since removed stay, unlisted.
         block = f"{layout.name}\\{layout.name}.streamingblock"
+        if archive_xl_path_too_long(block):
+            raise SectorExportError(
+                f"{block} runs past the {ARCHIVE_XL_PATH_LIMIT} characters of a depot path ArchiveXL hashes; "
+                "shorten the project's name."
+            )
         block_path = layout.raw_file(block, ".streamingblock.json")
         document = streaming_block_document(
             [descriptor for _owner, _text, descriptor in written],

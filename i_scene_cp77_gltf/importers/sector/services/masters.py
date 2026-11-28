@@ -16,6 +16,7 @@ from ....assetio.paths import (
 )
 from ....assetio.sector_model import PROXY_PHASE
 from ....assetio.values import cname_text
+from ....blender.entity.records import appearance_record, entity_record
 from ....blender.naming import fit_id_name
 from ....blender.physics.actors import unregister_actors
 from ....blender.transactions import child_import_savepoint, rollback_import_child
@@ -132,7 +133,7 @@ def _adopt_entity_rigs(collection, rigs):
             continue
 
         for source_collection in source_collections:
-            if source_collection is collection:
+            if source_collection is collection or entity_record(source_collection):
                 continue
             try:
                 if source_collection.objects.get(rig.name) is rig:
@@ -189,7 +190,8 @@ def _adopt_entity_rigs_for_collections(collections, rigs):
             continue
 
         for source_collection in source_collections:
-            if id(source_collection) in target_ids:
+            # The entity collection keeps its rig; each master links it too, so instances carry it.
+            if id(source_collection) in target_ids or entity_record(source_collection):
                 continue
             try:
                 if source_collection.objects.get(rig.name) is rig:
@@ -406,11 +408,49 @@ def _collection_has_materials(collection):
     return False
 
 
-def _collection_is_linked_master(masters, collection):
+def _entity_masters(masters):
+    """(owner, master) for each entity master under MasterInstances; a collection with no appearances owns itself"""
+    for child in masters.children:
+        record = entity_record(child)
+        if record is None:
+            yield child, child
+            continue
+        members = [
+            member.collection
+            for member in record.members
+            if member.collection is not None
+        ]
+        for member in members or (child,):
+            yield child, member
+
+
+def _master_owner(masters, collection):
+    """The child of masters that is collection or lists it among its entity's appearances, or None"""
+    if masters.children.get(collection.name) is collection:
+        return collection
+    for child in masters.children:
+        record = entity_record(child)
+        if record is not None and any(
+            member.collection == collection for member in record.members
+        ):
+            return child
+    return None
+
+
+def _collection_is_linked_master(masters, collection, owner=None):
+    """Whether collection is a master under masters; owner, when known, is the child of masters that holds it"""
     if collection is None:
         return False
     try:
-        return masters.children.get(collection.name) is collection
+        if owner is None:
+            return _master_owner(masters, collection) is not None
+        if masters.children.get(owner.name) is not owner:
+            return False
+        record = entity_record(owner)
+        return owner is collection or (
+            record is not None
+            and any(member.collection == collection for member in record.members)
+        )
     except (AttributeError, ReferenceError, TypeError) as error:
         log_once(
             _LOG,
@@ -425,6 +465,7 @@ def _collection_is_linked_master(masters, collection):
 
 def _collection_matches_entity_master(
     collection,
+    owner,
     *,
     expected_path,
     valid_apps,
@@ -432,8 +473,11 @@ def _collection_matches_entity_master(
     require_materials,
 ):
     try:
-        stored_path = local_path_key(collection.get("depotPath", ""))
-        stored_app = str(collection.get("appearanceName", ""))
+        entity = entity_record(owner)
+        stored_path = local_path_key(entity.ent_depot if entity is not None else "")
+        appearance = appearance_record(collection)
+        # An entity without appearances is its own master and matches any request.
+        stored_app = appearance.app_name if appearance is not None else None
         stored_signature = str(
             collection.get("cp77_sector_entity_master_signature", "")
         )
@@ -450,7 +494,7 @@ def _collection_matches_entity_master(
 
     if stored_path and stored_path != expected_path:
         return False
-    if valid_apps and stored_app not in valid_apps:
+    if valid_apps and stored_app is not None and stored_app not in valid_apps:
         return False
     if not stored_signature or stored_signature != signature:
         return False
@@ -534,6 +578,8 @@ class EntityMasterService:
         self._random_draws = {}
         self._scene_index_count = -1
         self._scene_by_signature = {}
+        # Each master's owner under MasterInstances, by the master's pointer, as last found.
+        self._owners = {}
         self._failed_requests = {}
         self.stats = {
             "document_hits": 0,
@@ -621,11 +667,8 @@ class EntityMasterService:
     ):
         for collection in imported_collections:
             try:
-                names = {
-                    str(collection.get("appearanceName", "")),
-                    str(collection.get("cp77_requested_appearance_name", "")),
-                    str(collection.get("cp77_display_appearance_name", "")),
-                }
+                record = appearance_record(collection)
+                names = {record.app_name, record.entry_name} if record else set()
                 if selected_appearance in names:
                     return collection
             except (AttributeError, ReferenceError, TypeError) as error:
@@ -645,7 +688,7 @@ class EntityMasterService:
 
     def _rebuild_scene_index(self, masters):
         by_signature = {}
-        for collection in masters.children:
+        for owner, collection in _entity_masters(masters):
             try:
                 signature = str(
                     collection.get("cp77_sector_entity_master_signature", "")
@@ -661,7 +704,7 @@ class EntityMasterService:
                 )
                 continue
             if signature:
-                by_signature.setdefault(signature, []).append(collection)
+                by_signature.setdefault(signature, []).append((owner, collection))
         self._scene_by_signature = by_signature
         self._scene_index_count = len(masters.children)
         self.stats["scene_index_builds"] += 1
@@ -682,34 +725,69 @@ class EntityMasterService:
         valid_apps = {str(value) for value in (requested_app, resolved_app) if value}
         checked = set()
         for candidate in candidates:
-            collection = masters.children.get(candidate)
-            if collection is None:
+            collection = bpy.data.collections.get(candidate)
+            owner = (
+                _master_owner(masters, collection) if collection is not None else None
+            )
+            if owner is None:
                 continue
             checked.add(id(collection))
             if _collection_matches_entity_master(
                 collection,
+                owner,
                 expected_path=expected_path,
                 valid_apps=valid_apps,
                 signature=signature,
                 require_materials=require_materials,
             ):
+                self._owners[collection.as_pointer()] = owner
                 return collection
 
         if self._scene_index_count != len(masters.children):
             self._rebuild_scene_index(masters)
 
-        for collection in self._scene_by_signature.get(signature, ()):
+        for owner, collection in self._scene_by_signature.get(signature, ()):
             if id(collection) in checked:
                 continue
             if _collection_matches_entity_master(
                 collection,
+                owner,
                 expected_path=expected_path,
                 valid_apps=valid_apps,
                 signature=signature,
                 require_materials=require_materials,
             ):
+                self._owners[collection.as_pointer()] = owner
                 return collection
         return None
+
+    def _linked(self, masters, collection):
+        """Whether collection is a master under masters, checked through the owner last found for it"""
+        if collection is None:
+            return False
+        try:
+            pointer = collection.as_pointer()
+            owner = self._owners.get(pointer)
+            if owner is not None and _collection_is_linked_master(
+                masters, collection, owner
+            ):
+                return True
+            owner = _master_owner(masters, collection)
+        except (AttributeError, ReferenceError, TypeError) as error:
+            # A cached master removed since, by the author or an undo.
+            log_once(
+                _LOG,
+                "DEBUG",
+                ("EntityMasterService._linked", type(error).__name__),
+                "linked master check: fell back after %s",
+                error,
+                exc_info=True,
+            )
+            return False
+        if owner is None:
+            return False
+        self._owners[pointer] = owner
+        return True
 
     def _invalidate_scene_index(self):
         self._scene_index_count = -1
@@ -739,7 +817,7 @@ class EntityMasterService:
     ):
         with_materials = bool(self.session.options.with_materials)
         collection = self.cache.get(cache_key)
-        if not _collection_is_linked_master(masters, collection) or (
+        if not self._linked(masters, collection) or (
             str(collection.get("cp77_sector_entity_master_signature", "")) != signature
         ):
             self.cache.pop(cache_key, None)
@@ -923,12 +1001,10 @@ class EntityMasterService:
             by_appearance = {}
             for collection in imported_collections:
                 try:
-                    for key in (
-                        "appearanceName",
-                        "cp77_requested_appearance_name",
-                        "cp77_display_appearance_name",
+                    record = appearance_record(collection)
+                    for name in (
+                        (record.app_name, record.entry_name) if record else ()
                     ):
-                        name = str(collection.get(key, ""))
                         if name:
                             by_appearance.setdefault(name, collection)
                 except (AttributeError, ReferenceError, TypeError) as exc:
@@ -1015,7 +1091,7 @@ class EntityMasterService:
         signature, cache_key = self._identity(entpath, selected_appearance)
 
         collection = self.cache.get(cache_key)
-        if not _collection_is_linked_master(masters, collection):
+        if not self._linked(masters, collection):
             self.cache.pop(cache_key, None)
             collection = None
         else:
