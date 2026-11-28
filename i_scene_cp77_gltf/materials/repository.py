@@ -7,6 +7,7 @@ from ..assetio.index import IndexPolicy, build_asset_index
 from ..assetio.paths import (
     LOCAL_PATHS_IGNORE_CASE,
     LocalPath,
+    accessible_path,
     depot_path_key,
     is_local_absolute,
 )
@@ -216,7 +217,9 @@ class MaterialResourceRepository:
         )
         value = os.fspath(reference) if reference else ""
         if value and not value.casefold().endswith(".json"):
-            if not is_local_absolute(value) or not os.path.isfile(value):
+            if not is_local_absolute(value) or not os.path.isfile(
+                accessible_path(value)
+            ):
                 value = f"{value}.json"
         provided = (
             self._provided.get(LocalPath.from_value(value).key)

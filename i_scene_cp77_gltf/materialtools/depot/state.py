@@ -29,7 +29,7 @@ def _material_depot_path(material):
     if material is None:
         return ""
     try:
-        value = str(material.get("DepotPath", "") or "").strip()
+        value = str(material.get("depotPath", "") or "").strip()
     except (AttributeError, ReferenceError, TypeError) as error:
         log_once(
             _LOG,

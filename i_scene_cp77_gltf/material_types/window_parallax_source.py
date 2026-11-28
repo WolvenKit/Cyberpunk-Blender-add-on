@@ -1,17 +1,11 @@
 from dataclasses import dataclass
 
 from ..blender import shader_nodes
-from ..blender.mesh import (
-    SOURCE_FRAME_VALID_ATTRIBUTE,
-    SOURCE_NORMAL_ATTRIBUTE,
-    SOURCE_TANGENT_ATTRIBUTE,
-    SOURCE_TANGENT_SIGN_ATTRIBUTE,
-)
 from ..materials.blender.nodes import create_node
 from .bundles import material_bundle_node
 from .graph import (
     combine_xyz_socket,
-    cp77_bitangent_socket,
+    cp77_tangent_sign_socket,
     cp77_uv_tangent_node,
     fract_socket,
 )
@@ -42,19 +36,10 @@ def _build_source_basis_nodes(tree, location=(-4200, 700)):
     geometry = create_node(
         tree.nodes, "ShaderNodeNewGeometry", location, label="Window Source Geometry"
     )
-
-    fallback_tangent_world = cp77_uv_tangent_node(
+    tangent_world = cp77_uv_tangent_node(
         tree.nodes,
         (location[0], location[1] - 180),
-        label="Window Fallback Tangent",
-    )
-    fallback_bitangent_world = cp77_bitangent_socket(
-        tree.nodes,
-        tree.links,
-        geometry.outputs["Normal"],
-        fallback_tangent_world.outputs["Tangent"],
-        (location[0] + 180, location[1] - 520),
-        label="Window Fallback Binormal",
+        label="Window Tangent",
     )
 
     position_local = create_node(
@@ -91,378 +76,174 @@ def _build_source_basis_nodes(tree, location=(-4200, 700)):
         source_view_world.outputs["Vector"], source_view_local.inputs["Vector"]
     )
 
-    fallback_tangent_local = create_node(
+    tangent_local = create_node(
         tree.nodes,
         "ShaderNodeVectorTransform",
         (location[0] + 350, location[1] - 120),
-        label="Window Fallback Tangent Local",
+        label="Window Tangent Local",
     )
-    fallback_tangent_local.vector_type = "VECTOR"
-    fallback_tangent_local.convert_from = "WORLD"
-    fallback_tangent_local.convert_to = "OBJECT"
-    tree.links.new(
-        fallback_tangent_world.outputs["Tangent"],
-        fallback_tangent_local.inputs["Vector"],
-    )
+    tangent_local.vector_type = "VECTOR"
+    tangent_local.convert_from = "WORLD"
+    tangent_local.convert_to = "OBJECT"
+    tree.links.new(tangent_world.outputs["Tangent"], tangent_local.inputs["Vector"])
 
-    fallback_normal_local = create_node(
+    normal_local = create_node(
         tree.nodes,
         "ShaderNodeVectorTransform",
         (location[0] + 350, location[1] - 300),
-        label="Window Fallback Normal Local",
+        label="Window Normal Local",
     )
-    fallback_normal_local.vector_type = "NORMAL"
-    fallback_normal_local.convert_from = "WORLD"
-    fallback_normal_local.convert_to = "OBJECT"
-    tree.links.new(geometry.outputs["Normal"], fallback_normal_local.inputs["Vector"])
+    normal_local.vector_type = "NORMAL"
+    normal_local.convert_from = "WORLD"
+    normal_local.convert_to = "OBJECT"
+    tree.links.new(geometry.outputs["Normal"], normal_local.inputs["Vector"])
 
-    fallback_bitangent_local = create_node(
+    tangent_sign = cp77_tangent_sign_socket(
         tree.nodes,
-        "ShaderNodeVectorTransform",
-        (location[0] + 350, location[1] - 500),
-        label="Window Fallback Binormal Local",
-    )
-    fallback_bitangent_local.vector_type = "VECTOR"
-    fallback_bitangent_local.convert_from = "WORLD"
-    fallback_bitangent_local.convert_to = "OBJECT"
-    tree.links.new(fallback_bitangent_world, fallback_bitangent_local.inputs["Vector"])
-
-    valid_attribute = create_node(
-        tree.nodes,
-        "ShaderNodeAttribute",
-        (location[0] + 180, location[1] + 300),
-        label="Window Source Frame Valid",
-    )
-    valid_attribute.attribute_type = "GEOMETRY"
-    valid_attribute.attribute_name = SOURCE_FRAME_VALID_ATTRIBUTE
-    valid = valid_attribute.outputs.get("Fac") or valid_attribute.outputs["Factor"]
-
-    tangent_attribute = create_node(
-        tree.nodes,
-        "ShaderNodeAttribute",
-        (location[0] + 180, location[1] - 120),
-        label="Window Source Tangent Attribute",
-    )
-    tangent_attribute.attribute_type = "GEOMETRY"
-    tangent_attribute.attribute_name = SOURCE_TANGENT_ATTRIBUTE
-
-    normal_attribute = create_node(
-        tree.nodes,
-        "ShaderNodeAttribute",
-        (location[0] + 180, location[1] - 300),
-        label="Window Source Normal Attribute",
-    )
-    normal_attribute.attribute_type = "GEOMETRY"
-    normal_attribute.attribute_name = SOURCE_NORMAL_ATTRIBUTE
-
-    sign_attribute = create_node(
-        tree.nodes,
-        "ShaderNodeAttribute",
+        tree.links,
         (location[0] + 180, location[1] - 680),
-        label="Window Source Tangent Sign",
+        label="Window Tangent Sign",
     )
-    sign_attribute.attribute_type = "GEOMETRY"
-    sign_attribute.attribute_name = SOURCE_TANGENT_SIGN_ATTRIBUTE
-    source_sign = sign_attribute.outputs.get("Fac") or sign_attribute.outputs["Factor"]
 
-    valid_threshold = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "GREATER_THAN",
-        None,
-        0.5,
-        label="Window Source Frame Sentinel Valid",
-        location=(location[0] + 530, location[1] + 300),
-        hide=True,
-    ).node
-    tree.links.new(valid, valid_threshold.inputs["Value"])
-
-    tangent_length = shader_nodes.vector_math(
-        tree.nodes,
-        tree.links,
-        "LENGTH",
-        label="Window Source Tangent Length",
-        location=(location[0] + 530, location[1] - 120),
-        hide=True,
-    ).node
-    tree.links.new(tangent_attribute.outputs["Vector"], tangent_length.inputs["Vector"])
-    tangent_valid = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "GREATER_THAN",
-        None,
-        _EPSILON,
-        label="Window Source Tangent Valid",
-        location=(location[0] + 710, location[1] - 120),
-        hide=True,
-    ).node
-    tree.links.new(tangent_length.outputs["Value"], tangent_valid.inputs["Value"])
-
-    normal_length = shader_nodes.vector_math(
-        tree.nodes,
-        tree.links,
-        "LENGTH",
-        label="Window Source Normal Length",
-        location=(location[0] + 530, location[1] - 300),
-        hide=True,
-    ).node
-    tree.links.new(normal_attribute.outputs["Vector"], normal_length.inputs["Vector"])
-    normal_valid = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "GREATER_THAN",
-        None,
-        _EPSILON,
-        label="Window Source Normal Valid",
-        location=(location[0] + 710, location[1] - 300),
-        hide=True,
-    ).node
-    tree.links.new(normal_length.outputs["Value"], normal_valid.inputs["Value"])
-
-    sign_absolute = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "ABSOLUTE",
-        label="Window Source Tangent Sign Absolute",
-        location=(location[0] + 530, location[1] - 720),
-        hide=True,
-    ).node
-    tree.links.new(source_sign, sign_absolute.inputs["Value"])
-    sign_valid = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "GREATER_THAN",
-        None,
-        _EPSILON,
-        label="Window Source Tangent Sign Valid",
-        location=(location[0] + 710, location[1] - 720),
-        hide=True,
-    ).node
-    tree.links.new(sign_absolute.outputs["Value"], sign_valid.inputs["Value"])
-
-    frame_and_tangent = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "MULTIPLY",
-        label="Window Source Frame and Tangent Valid",
-        location=(location[0] + 900, location[1] + 300),
-        hide=True,
-    ).node
-    tree.links.new(valid_threshold.outputs["Value"], frame_and_tangent.inputs["Value"])
-    tree.links.new(
-        tangent_valid.outputs["Value"],
-        shader_nodes.socket_by_identifier(frame_and_tangent.inputs, "Value_001"),
-    )
-    frame_and_normal = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "MULTIPLY",
-        label="Window Source Frame and Normal Valid",
-        location=(location[0] + 1070, location[1] + 300),
-        hide=True,
-    ).node
-    tree.links.new(frame_and_tangent.outputs["Value"], frame_and_normal.inputs["Value"])
-    tree.links.new(
-        normal_valid.outputs["Value"],
-        shader_nodes.socket_by_identifier(frame_and_normal.inputs, "Value_001"),
-    )
-    frame_valid = shader_nodes.math(
-        tree.nodes,
-        tree.links,
-        "MULTIPLY",
-        label="Window Source Frame Data Valid",
-        location=(location[0] + 1240, location[1] + 300),
-        hide=True,
-    ).node
-    tree.links.new(frame_and_normal.outputs["Value"], frame_valid.inputs["Value"])
-    tree.links.new(
-        sign_valid.outputs["Value"],
-        shader_nodes.socket_by_identifier(frame_valid.inputs, "Value_001"),
-    )
-    valid = frame_valid.outputs["Value"]
-
-    source_bitangent_cross = shader_nodes.vector_math(
+    bitangent_cross = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "CROSS_PRODUCT",
-        label="Window Source Local Binormal Cross",
+        label="Window Local Binormal Cross",
         location=(location[0] + 530, location[1] - 560),
         hide=True,
     ).node
+    tree.links.new(normal_local.outputs["Vector"], bitangent_cross.inputs["Vector"])
     tree.links.new(
-        normal_attribute.outputs["Vector"], source_bitangent_cross.inputs["Vector"]
+        tangent_local.outputs["Vector"],
+        shader_nodes.socket_by_identifier(bitangent_cross.inputs, "Vector_001"),
     )
-    tree.links.new(
-        tangent_attribute.outputs["Vector"],
-        shader_nodes.socket_by_identifier(source_bitangent_cross.inputs, "Vector_001"),
-    )
-    source_cross_normalize = shader_nodes.vector_math(
+    cross_normalize = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "NORMALIZE",
-        label="Window Source Local Binormal Cross Normalize",
+        label="Window Local Binormal Cross Normalize",
         location=(location[0] + 710, location[1] - 560),
         hide=True,
     ).node
-    tree.links.new(
-        source_bitangent_cross.outputs["Vector"],
-        source_cross_normalize.inputs["Vector"],
-    )
-    source_cross_split = create_node(
+    tree.links.new(bitangent_cross.outputs["Vector"], cross_normalize.inputs["Vector"])
+    cross_split = create_node(
         tree.nodes,
         "ShaderNodeSeparateXYZ",
         (location[0] + 880, location[1] - 620),
-        label="Window Source Binormal Cross XYZ",
+        label="Window Binormal Cross XYZ",
     )
-    tree.links.new(
-        source_cross_normalize.outputs["Vector"], source_cross_split.inputs["Vector"]
-    )
-    source_cross_z_abs = shader_nodes.math(
+    tree.links.new(cross_normalize.outputs["Vector"], cross_split.inputs["Vector"])
+    cross_z_abs = shader_nodes.math(
         tree.nodes,
         tree.links,
         "ABSOLUTE",
-        label="Window Source Binormal Vertical Absolute",
+        label="Window Binormal Vertical Absolute",
         location=(location[0] + 1050, location[1] - 700),
         hide=True,
     ).node
-    tree.links.new(source_cross_split.outputs["Z"], source_cross_z_abs.inputs["Value"])
-    source_vertical_valid = shader_nodes.math(
+    tree.links.new(cross_split.outputs["Z"], cross_z_abs.inputs["Value"])
+    vertical_valid = shader_nodes.math(
         tree.nodes,
         tree.links,
         "GREATER_THAN",
         None,
         _VERTICAL_BASIS_THRESHOLD,
-        label="Window Source Binormal Vertical Valid",
+        label="Window Binormal Vertical Valid",
         location=(location[0] + 1220, location[1] - 700),
         hide=True,
     ).node
-    tree.links.new(
-        source_cross_z_abs.outputs["Value"], source_vertical_valid.inputs["Value"]
-    )
-    source_cross_z_positive = shader_nodes.math(
+    tree.links.new(cross_z_abs.outputs["Value"], vertical_valid.inputs["Value"])
+    cross_z_positive = shader_nodes.math(
         tree.nodes,
         tree.links,
         "GREATER_THAN",
         None,
         0.0,
-        label="Window Source Binormal Cross Z Positive",
+        label="Window Binormal Cross Z Positive",
         location=(location[0] + 1050, location[1] - 820),
         hide=True,
     ).node
-    tree.links.new(
-        source_cross_split.outputs["Z"], source_cross_z_positive.inputs["Value"]
-    )
-    source_cross_z_scale = shader_nodes.math(
+    tree.links.new(cross_split.outputs["Z"], cross_z_positive.inputs["Value"])
+    cross_z_scale = shader_nodes.math(
         tree.nodes,
         tree.links,
         "MULTIPLY",
         None,
         -2.0,
-        label="Window Source Vertical Sign Scale",
+        label="Window Vertical Sign Scale",
         location=(location[0] + 1220, location[1] - 820),
         hide=True,
     ).node
-    tree.links.new(
-        source_cross_z_positive.outputs["Value"], source_cross_z_scale.inputs["Value"]
-    )
-    source_vertical_sign = shader_nodes.math(
+    tree.links.new(cross_z_positive.outputs["Value"], cross_z_scale.inputs["Value"])
+    vertical_sign = shader_nodes.math(
         tree.nodes,
         tree.links,
         "ADD",
         None,
         1.0,
-        label="Window Source Vertical Sign",
+        label="Window Vertical Sign",
         location=(location[0] + 1390, location[1] - 820),
         hide=True,
     ).node
-    tree.links.new(
-        source_cross_z_scale.outputs["Value"], source_vertical_sign.inputs["Value"]
-    )
+    tree.links.new(cross_z_scale.outputs["Value"], vertical_sign.inputs["Value"])
+    # A wall window's binormal points up whatever its tangent sign, so its rooms stand upright.
     parallax_sign = shader_nodes.lerp(
         tree.nodes,
         tree.links,
-        source_sign,
-        source_vertical_sign.outputs["Value"],
-        source_vertical_valid.outputs["Value"],
+        tangent_sign,
+        vertical_sign.outputs["Value"],
+        vertical_valid.outputs["Value"],
         name="Window Parallax Binormal Sign Select",
         location=(location[0] + 1390, location[1] - 660),
     )
-    source_bitangent = shader_nodes.vector_math(
+    bitangent = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "SCALE",
-        label="Window Source Local Binormal",
+        label="Window Local Binormal",
         location=(location[0] + 1760, location[1] - 560),
         hide=True,
     ).node
-    tree.links.new(
-        source_bitangent_cross.outputs["Vector"], source_bitangent.inputs["Vector"]
-    )
-    tree.links.new(parallax_sign, source_bitangent.inputs["Scale"])
+    tree.links.new(bitangent_cross.outputs["Vector"], bitangent.inputs["Vector"])
+    tree.links.new(parallax_sign, bitangent.inputs["Scale"])
 
-    tangent_selected = shader_nodes.vector_lerp(
-        tree.nodes,
-        tree.links,
-        fallback_tangent_local.outputs["Vector"],
-        tangent_attribute.outputs["Vector"],
-        valid,
-        name="Window Source Tangent Select",
-        location=(location[0] + 900, location[1] - 120),
-    )
     tangent_normalize = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "NORMALIZE",
-        label="Window Source Tangent Normalize",
+        label="Window Tangent Normalize",
         location=(location[0] + 1240, location[1] - 120),
         hide=True,
     ).node
-    tree.links.new(tangent_selected, tangent_normalize.inputs["Vector"])
+    tree.links.new(tangent_local.outputs["Vector"], tangent_normalize.inputs["Vector"])
     tangent_source = tangent_normalize.outputs["Vector"]
 
-    normal_selected = shader_nodes.vector_lerp(
-        tree.nodes,
-        tree.links,
-        fallback_normal_local.outputs["Vector"],
-        normal_attribute.outputs["Vector"],
-        valid,
-        name="Window Source Normal Select",
-        location=(location[0] + 900, location[1] - 300),
-    )
     normal_normalize = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "NORMALIZE",
-        label="Window Source Normal Normalize",
+        label="Window Normal Normalize",
         location=(location[0] + 1240, location[1] - 300),
         hide=True,
     ).node
-    tree.links.new(normal_selected, normal_normalize.inputs["Vector"])
+    tree.links.new(normal_local.outputs["Vector"], normal_normalize.inputs["Vector"])
     normal_source = normal_normalize.outputs["Vector"]
 
-    bitangent_selected = shader_nodes.vector_lerp(
-        tree.nodes,
-        tree.links,
-        fallback_bitangent_local.outputs["Vector"],
-        source_bitangent.outputs["Vector"],
-        valid,
-        name="Window Source Binormal Select",
-        location=(location[0] + 900, location[1] - 500),
-    )
     bitangent_normalize = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "NORMALIZE",
-        label="Window Source Binormal Normalize",
+        label="Window Binormal Normalize",
         location=(location[0] + 1240, location[1] - 500),
         hide=True,
     ).node
-    tree.links.new(bitangent_selected, bitangent_normalize.inputs["Vector"])
+    tree.links.new(bitangent.outputs["Vector"], bitangent_normalize.inputs["Vector"])
     negative_bitangent = shader_nodes.vector_math(
         tree.nodes,
         tree.links,
         "SCALE",
-        label="-Window Source Binormal",
+        label="-Window Binormal",
         location=(location[0] + 1420, location[1] - 500),
         hide=True,
     ).node

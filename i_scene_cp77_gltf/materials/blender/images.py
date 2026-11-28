@@ -8,11 +8,16 @@ import bpy
 
 from ...assetio.index import build_asset_index, files_by_name
 from ...assetio.names import fnv1a64
-from ...assetio.paths import is_windows_absolute, strip_windows_extended_prefix
+from ...assetio.paths import (
+    accessible_path,
+    is_windows_absolute,
+    strip_windows_extended_prefix,
+)
 from ...blender.identity import rna_identity
 from ...blender.image_cache import LoadedImageIndex
 from ...blender.transactions import track_created_datablock
 from ...core.log import get_logger
+from ..repository import MATERIAL_IMAGE_EXTENSIONS
 from ..resources import active_material_asset_indexes
 from .helper_caches import register_helper_cache
 from .profiling import begin_material_phase, end_material_phase
@@ -33,6 +38,17 @@ _IMAGE_PLACEHOLDER_PROP = "_cp77_image_placeholder"
 _IMAGE_SOURCE_PATH_PROP = "_cp77_image_source_path"
 _UI_DEFAULT_IMAGE_PROP = "_cp77_ui_default_image"
 _ui_default_image_name = ""
+
+
+def material_image_format(material):
+    """The texture format material's images were loaded in, else the default"""
+    tree = getattr(material, "node_tree", None)
+    for node in tree.nodes if tree is not None else ():
+        image = getattr(node, "image", None)
+        extension = os.path.splitext(image.filepath if image is not None else "")[1]
+        if extension.casefold() in MATERIAL_IMAGE_EXTENSIONS:
+            return extension[1:].casefold()
+    return DEFAULT_IMAGE_FORMAT
 
 
 @lru_cache(maxsize=64)
@@ -86,7 +102,7 @@ def _filepath_key(path):
 
 def _file_is_available(filepath):
     filepath_key = _filepath_key(filepath)
-    return bool(filepath_key and os.path.isfile(filepath_key))
+    return bool(filepath_key and os.path.isfile(accessible_path(filepath_key)))
 
 
 def _image_source_path(image):
@@ -315,6 +331,8 @@ def _new_placeholder_image(name, filepath, is_normal=False, error=None):
 
 
 def _new_file_image(name, filepath, is_normal=False):
+    # Blender opens and reloads a path too long for a plain one only in the extended form, so the image keeps it.
+    filepath = accessible_path(filepath)
     started = begin_material_phase()
     image = None
     try:
@@ -459,7 +477,7 @@ def _resolve_embedded_image(reference, image_format, roots):
     for directory in dict.fromkeys(
         os.path.normpath(directory) for directory in directories
     ):
-        if os.path.isdir(directory):
+        if os.path.isdir(accessible_path(directory)):
             found = _embedded_files(directory, ext, depth=1).get(filename.casefold())
             if found:
                 return found

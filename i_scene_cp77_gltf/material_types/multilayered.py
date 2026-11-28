@@ -13,6 +13,7 @@ from ..assetio.index import IndexPolicy, build_asset_index
 from ..assetio.paths import (
     LOCAL_PATHS_IGNORE_CASE,
     absolute_local_path_key,
+    accessible_path,
     local_path_key,
     normalize_local_path,
 )
@@ -1723,7 +1724,7 @@ class Multilayered(MaterialTypeBase):
             return None
         # A file at its expected path needs no index, and where paths ignore case the index (keyed by that same path)
         # cannot find one the direct lookup missed. Indexing a whole depot root costs seconds.
-        if os.path.isfile(filepath):
+        if os.path.isfile(accessible_path(filepath)):
             return normalize_local_path(filepath)
         if LOCAL_PATHS_IGNORE_CASE:
             return None

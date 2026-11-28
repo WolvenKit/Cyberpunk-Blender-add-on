@@ -1,7 +1,6 @@
 import numpy as np
 
 from ..blender import shader_nodes
-from ..blender.mesh import SOURCE_NORMAL_ATTRIBUTE
 from ..materials.blender.images import image_is_placeholder
 from .bundles import vector_lerp_socket
 from .decal_profiles import mesh_profile
@@ -31,28 +30,15 @@ def vehicle_dirt_material_needs_rebuild(material):
 
 
 def prepare_vehicle_dirt_mesh(obj, materials):
-    """Prepare source normals for dirt sampling in the mesh coordinate frame"""
+    """Store the corner normals for dirt sampling in the mesh coordinate frame"""
     if not any(
         material is not None and material.get("cp77_vehicle_decal_dirt_version")
         for material in materials
     ):
         return
     mesh = obj.data
-    source = mesh.attributes.get(SOURCE_NORMAL_ATTRIBUTE)
-    if (
-        source is not None
-        and source.domain == "POINT"
-        and source.data_type == "FLOAT_VECTOR"
-        and len(source.data) == len(mesh.vertices)
-    ):
-        values = np.empty((len(mesh.vertices), 3), dtype=np.float32)
-        source.data.foreach_get("vector", values.reshape(-1))
-        indices = np.empty(len(mesh.loops), dtype=np.int32)
-        mesh.loops.foreach_get("vertex_index", indices)
-        values = values[indices]
-    else:
-        values = np.empty((len(mesh.loops), 3), dtype=np.float32)
-        mesh.corner_normals.foreach_get("vector", values.reshape(-1))
+    values = np.empty((len(mesh.loops), 3), dtype=np.float32)
+    mesh.corner_normals.foreach_get("vector", values.reshape(-1))
     attribute = mesh.attributes.get(LOCAL_NORMAL_ATTRIBUTE)
     if attribute is not None and (
         attribute.domain != "CORNER" or attribute.data_type != "FLOAT_VECTOR"

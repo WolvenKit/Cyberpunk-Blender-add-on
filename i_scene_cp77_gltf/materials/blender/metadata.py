@@ -1,3 +1,7 @@
+# The multilayer fields a game material has only when its template uses them.
+_MULTILAYER_KEYS = ("GlobalNormal", "MultilayerMask")
+
+
 def material_metadata(material_data):
     if "BaseMaterial" not in material_data:
         return None
@@ -5,12 +9,7 @@ def material_metadata(material_data):
     return {
         "Name": material_data.get("Name", ""),
         "BaseMaterial": material_data["BaseMaterial"],
-        "GlobalNormal": data.get("GlobalNormal", "None"),
-        "MultilayerMask": data.get("MultilayerMask", "None"),
-        "DiffuseMap": data.get(
-            "DiffuseMap",
-            data.get("BaseColor", data.get("DiffuseTexture", "None")),
-        ),
+        **{key: data[key] for key in _MULTILAYER_KEYS if data.get(key) is not None},
     }
 
 
@@ -19,10 +18,11 @@ def apply_material_metadata(material, metadata):
     values = {
         "cp77_source_material_name": metadata["Name"],
         "BaseMaterial": metadata["BaseMaterial"],
-        "GlobalNormal": metadata["GlobalNormal"],
-        "MultilayerMask": metadata["MultilayerMask"],
-        "DiffuseMap": metadata["DiffuseMap"],
+        **{key: metadata[key] for key in _MULTILAYER_KEYS if key in metadata},
     }
+    for key in _MULTILAYER_KEYS:
+        if key not in values and key in material:
+            del material[key]
     for key, value in values.items():
         if key not in material or material.get(key) != value:
             material[key] = value

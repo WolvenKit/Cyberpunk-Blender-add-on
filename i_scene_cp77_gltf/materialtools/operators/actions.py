@@ -550,7 +550,7 @@ class CP77MaterialReload(Operator):
                 logger=_LOG,
             )
             return {"CANCELLED"}
-        if not active_material.get("sourcePath"):
+        if not active_material.get("materialJson"):
             report(
                 self,
                 "ERROR",

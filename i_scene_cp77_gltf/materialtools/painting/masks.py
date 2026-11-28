@@ -6,6 +6,8 @@ from ...blender.operator_results import OperationResult
 from ...blender.transactions import new_tracked_datablock, track_mutation, transactional
 from ...core.log import get_logger, log_once
 from ...core.notifications import report
+from ...materials.blender.images import image_is_placeholder
+from ...materials.blender.multilayer import layer_mask_image, mask_set_sizes
 from ..common.constants import (
     MASK_LAYER_PROPERTY,
     MASK_NODE_ROLE,
@@ -92,6 +94,23 @@ def _node_removed(node_tree, node):
         return True
 
 
+# The texture brush Paint Mask starts with, from Blender's essentials library.
+_DEFAULT_BRUSH = "Paint Hard"
+
+
+def _set_sizes(context, obj):
+    """The sizes WolvenKit stores the mask set of obj's active material at"""
+    images = (
+        layer_mask_image(layer)
+        for _index, layer in linked_layer_states(context, obj=obj)
+    )
+    return mask_set_sizes(
+        tuple(image.size)
+        for image in images
+        if image is not None and not image_is_placeholder(image)
+    )
+
+
 @transactional("Mask generation")
 def generate_mask_images(context, dimensions=1024, obj=None, layer_indices=None):
     """Link a blank mask image to each linked layer past the first whose mask has none"""
@@ -103,6 +122,7 @@ def generate_mask_images(context, dimensions=1024, obj=None, layer_indices=None)
         return OperationResult.cancelled(state.error_message)
     targets = None if layer_indices is None else {int(value) for value in layer_indices}
     existing_images = _existing_mask_images(state.material, dimensions)
+    set_sizes = _set_sizes(context, state.obj)
     warnings = []
     for layer_index, layer_node in linked_layer_states(context, obj=state.obj):
         if layer_index == 1 or (targets is not None and layer_index not in targets):
@@ -135,17 +155,19 @@ def generate_mask_images(context, dimensions=1024, obj=None, layer_indices=None)
             )
             socket_links = ()
         source = getattr(socket_links[0], "from_node", None) if socket_links else None
-        if (
-            source is not None
-            and getattr(source, "type", None) == "TEX_IMAGE"
-            and getattr(source, "image", None) is not None
-        ):
+        image_node = getattr(source, "type", None) == "TEX_IMAGE"
+        if image_node and getattr(source, "image", None) is not None:
             continue
-        if source is not None:
+        if source is not None and not image_node:
             warnings.append(
                 f"Layer {layer_index} mask is linked to a non-image node and was left unchanged."
             )
             continue
+        if len(set_sizes) == 2 and (dimensions, dimensions) not in set_sizes:
+            stored = " and ".join(f"{width}×{height}" for width, height in set_sizes)
+            return OperationResult.cancelled(
+                f"WolvenKit stores this mask set at {stored} only; create the mask at one of them."
+            )
         image = existing_images.get(layer_index)
         if image is None:
             image = new_tracked_datablock(
@@ -161,6 +183,16 @@ def generate_mask_images(context, dimensions=1024, obj=None, layer_indices=None)
             image[MASK_OWNER_PROPERTY] = state.material.name
             image[MASK_LAYER_PROPERTY] = layer_index
             existing_images[layer_index] = image
+        if image_node:
+            # An Image Texture whose image was removed takes the new mask where it is.
+            track_mutation(
+                ("materialtools_mask_image", id(state.node_tree), id(source)),
+                lambda node=source: setattr(node, "image", None),
+                verify=lambda node=source: getattr(node, "image", None) is None,
+                label=f"mask image {state.material.name} layer {layer_index}",
+            )
+            source.image = image
+            continue
         node = state.node_tree.nodes.new(type="ShaderNodeTexImage")
         track_mutation(
             ("materialtools_mask_node", id(state.node_tree), id(node)),
@@ -231,7 +263,7 @@ def activate_selected_mask(context):
 
 
 def switch_texture_brush(brush_name, context):
-    brush_name = str(brush_name or "Draw")
+    brush_name = str(brush_name or _DEFAULT_BRUSH)
     brushes = getattr(bpy.data, "brushes", None)
     brush = brushes.get(brush_name) if brushes is not None else None
     operator = getattr(getattr(bpy.ops, "brush", None), "asset_activate", None)
@@ -430,7 +462,7 @@ def toggle_texture_paint(owner, context):
         )
     activate_selected_mask(context)
     set_shared_preview(owner, context, True, mask=True)
-    brush_name = props.last_paint_brush or "Draw"
+    brush_name = props.last_paint_brush or _DEFAULT_BRUSH
     ok, reason = switch_texture_brush(brush_name, context)
     if not ok:
         report(owner, "WARNING", reason, logger=_LOG)

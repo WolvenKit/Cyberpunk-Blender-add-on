@@ -3,6 +3,7 @@ import os
 import bpy
 
 from ...assetio.documents import DocumentSession
+from ...assetio.paths import accessible_path
 from ...blender.identity import rna_identity
 from ...blender.transactions import (
     DatablockImportTransaction,
@@ -12,10 +13,12 @@ from ...blender.transactions import (
 )
 from ...material_types.multilayered import fresh_multilayer_runtime
 from ...materials.blender.builder import MaterialBuilder
-from ...materials.blender.images import DEFAULT_IMAGE_FORMAT
+from ...materials.blender.images import material_image_format
 from ...materials.blender.metadata import apply_material_metadata, material_metadata
 from ...materials.repository import MaterialRepository, MaterialResourceRepository
 from ...materials.resources import material_resource_scope
+
+_MATERIAL_JSON = ".Material.json"
 
 
 def _material_user_slots(material):
@@ -51,10 +54,10 @@ def reload_materials(context):
         active_material.get("cp77_source_material_name", active_material.name)
     )
 
-    base_path = active_material.get("sourcePath")
-    depot_path = active_material.get("DepotPath")
+    material_path = active_material.get("materialJson")
+    depot_path = active_material.get("depotPath")
     project_path = active_material.get("cp77_project_path")
-    if base_path is None and project_path:
+    if not material_path and project_path:
         mesh_path = next(
             (
                 collection.get("mesh")
@@ -64,12 +67,14 @@ def reload_materials(context):
             None,
         )
         if mesh_path:
-            base_path = os.path.join(project_path, mesh_path[: mesh_path.rfind(".")])
-    if base_path is None:
-        raise MaterialReloadError("Could not resolve material base path")
+            material_path = (
+                os.path.join(project_path, mesh_path[: mesh_path.rfind(".")])
+                + _MATERIAL_JSON
+            )
+    if not material_path:
+        raise MaterialReloadError("Could not resolve the material's Material.json")
 
-    material_path = base_path + ".Material.json"
-    if not os.path.exists(material_path):
+    if not os.path.exists(accessible_path(material_path)):
         raise MaterialReloadError("Material.json not found: " + material_path)
 
     owner = current_import_transaction()
@@ -110,10 +115,13 @@ def reload_materials(context):
                 )
             mats = list(bundle.materials)
             with material_resource_scope(material_resources):
-                image_format = str(
-                    active_material.get("cp77_image_format", "") or DEFAULT_IMAGE_FORMAT
+                builder = MaterialBuilder(
+                    None,
+                    depot_path,
+                    material_image_format(active_material),
+                    material_path[: -len(_MATERIAL_JSON)],
+                    material_json=material_path,
                 )
-                builder = MaterialBuilder(None, depot_path, image_format, base_path)
                 source_name = orig_mat_name
                 source_index = next(
                     (

@@ -27,7 +27,7 @@ def ensure_palette_for_template(template_path, material):
             ]
         return existing
     reference = template_path
-    depot_root = material_property(material, "DepotPath", "")
+    depot_root = material_property(material, "depotPath", "")
     resolved = resolve_rooted_path(
         reference,
         project_root=material_property(material, "cp77_project_path", ""),

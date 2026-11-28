@@ -20,6 +20,7 @@ from ...material_types.mat_common import find_input
 from ...material_types.multilayered import LAYER_BUNDLE_ITEMS
 from ...material_types.normal_math import vector_normal_z_node
 from ...materials.blender.layout import add_bundle_items
+from ...materials.blender.multilayer import layer_mask_image
 from ...materials.blender.nodes import (
     configure_tangent_normal_map,
 )
@@ -556,11 +557,8 @@ def _socket_default(socket, default=0.0):
 
 
 def _mask_image_area(layer_node):
-    mask = node_input(layer_node, "Mask")
-    source = _socket_source(mask)
-    node = getattr(source, "node", None) if source is not None else None
+    image = layer_mask_image(layer_node)
     try:
-        image = node.image if node is not None and node.type == "TEX_IMAGE" else None
         size = tuple(image.size) if image is not None else ()
     except ReferenceError:
         size = ()

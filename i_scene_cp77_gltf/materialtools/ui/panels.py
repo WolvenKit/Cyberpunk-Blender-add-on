@@ -7,7 +7,7 @@ from bpy.types import (
 from ...blender.workspace import is_animation_workspace
 from ...core.addon_identity import get_addon_preferences
 from ...core.log import get_logger, log_once
-from ...materials.blender.multilayer import linked_source
+from ...materials.blender.multilayer import layer_mask_image
 from ..common.access import node_input
 from ..depot.state import (
     is_multilayer_template_palette,
@@ -48,28 +48,6 @@ class CP77_UL_MultilayerPalettes(UIList):
             )
             flags.append(self.bitflag_filter_item if matched else 0)
         return flags, []
-
-
-def _mask_source(layer_node):
-    return linked_source(node_input(layer_node, "Mask"))
-
-
-def _mask_image(layer_node):
-    source = _mask_source(layer_node)
-    try:
-        return (
-            source.image if source is not None and source.type == "TEX_IMAGE" else None
-        )
-    except (AttributeError, ReferenceError) as error:
-        log_once(
-            _LOG,
-            "DEBUG",
-            ("_mask_image", type(error).__name__),
-            "mask image: fell back after %s",
-            error,
-            exc_info=True,
-        )
-        return None
 
 
 def _template_name(layer_node):
@@ -188,8 +166,8 @@ def _draw_mask(layout, context, props, state):
         _draw_mask_preview(layout, props)
         return
 
-    source = _mask_source(state.layer_node)
-    image = _mask_image(state.layer_node)
+    source = state.mask_node
+    image = layer_mask_image(state.layer_node)
     if source is not None and getattr(source, "type", None) != "TEX_IMAGE":
         row.alert = True
         row.label(text="Procedural mask", icon="ERROR")

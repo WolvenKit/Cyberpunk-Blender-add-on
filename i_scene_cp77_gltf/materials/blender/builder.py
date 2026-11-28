@@ -151,7 +151,6 @@ _SOURCE_METADATA_KEYS = (
     "BaseMaterial",
     "GlobalNormal",
     "MultilayerMask",
-    "DiffuseMap",
     "cp77_source_material_name",
 )
 
@@ -200,11 +199,12 @@ def _refresh_copied_tree(material):
 
 
 class MaterialBuilder:
-    def __init__(self, obj, BasePath, image_format, MeshPath):
+    def __init__(self, obj, BasePath, image_format, MeshPath, material_json=""):
         self.BasePath = BasePath
         self.image_format = image_format
         self.obj = obj
         self.MeshPath = MeshPath
+        self.material_json = material_json
         self.ProjPath = _project_path_from_mesh(MeshPath)
         self.addon_ver = get_addon_version()
         preferences = get_addon_preferences(required=False)
@@ -435,10 +435,9 @@ class MaterialBuilder:
         *,
         include_template=True,
     ):
-        bpyMat["sourcePath"] = self.MeshPath
-        bpyMat["DepotPath"] = self.BasePath
+        bpyMat["materialJson"] = self.material_json
+        bpyMat["depotPath"] = self.BasePath
         bpyMat["cp77_project_path"] = self.ProjPath
-        bpyMat["cp77_image_format"] = str(self.image_format)
         bpyMat["cp77_source_material_name"] = raw_material.get("Name", bpyMat.name)
         if include_template:
             bpyMat["MaterialTemplate"] = raw_material["MaterialTemplate"]

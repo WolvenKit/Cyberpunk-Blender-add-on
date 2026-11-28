@@ -669,13 +669,13 @@ def apply_template_to_shader(owner, context, palette=None):
         )
         previous_template_path = None
     # A created material has no depot until one of its layers uses a template from the depot.
-    records_depot = bool(depot_root) and not state.material.get("DepotPath")
+    records_depot = bool(depot_root) and not state.material.get("depotPath")
 
     try:
         template.base_node.node_tree = group
         state.layer_node["cp77_ml_template"] = str(template_path)
         if records_depot:
-            state.material["DepotPath"] = depot_root
+            state.material["depotPath"] = depot_root
         if not _set_palette(context, palette):
             raise RuntimeError("The selected palette could not be activated")
         with material_sync_guard():
@@ -713,7 +713,7 @@ def apply_template_to_shader(owner, context, palette=None):
             else:
                 state.layer_node["cp77_ml_template"] = previous_template_path
             if records_depot:
-                state.material["DepotPath"] = ""
+                state.material["depotPath"] = ""
         except (AttributeError, ReferenceError, RuntimeError, TypeError) as exc:
             log_once(
                 _LOG,

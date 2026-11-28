@@ -621,6 +621,38 @@ def linked_source(socket):
     return getattr(links[0], "from_node", None) if links else None
 
 
+def layer_mask_image(layer):
+    """The image a layer's Mask input reads, through any reroutes, or None"""
+    inputs = getattr(layer, "inputs", None)
+    source = linked_source(inputs.get("Mask") if inputs is not None else None)
+    visited = set()
+    while source is not None and id(source) not in visited:
+        visited.add(id(source))
+        if getattr(source, "type", None) == "TEX_IMAGE":
+            return getattr(source, "image", None)
+        if getattr(source, "type", None) != "REROUTE":
+            return None
+        reroute_inputs = getattr(source, "inputs", None)
+        source = linked_source(reroute_inputs[0] if reroute_inputs else None)
+    return None
+
+
+def mask_set_sizes(sizes):
+    """The two sizes WolvenKit stores a mask set at, its largest and its smallest, from its masks' sizes"""
+    sizes = tuple(sizes)
+    if not sizes:
+        return ()
+    largest = (
+        max(width for width, _height in sizes),
+        max(height for _width, height in sizes),
+    )
+    smallest = (
+        min(width for width, _height in sizes),
+        min(height for _width, height in sizes),
+    )
+    return (largest,) if largest == smallest else (largest, smallest)
+
+
 def layer_nodes(nodes, root, layer_count, include_disconnected):
     for index in range(layer_count):
         if include_disconnected:
@@ -719,7 +751,7 @@ def generate_override_palettes(objects, *, include_disconnected=False):
                 warnings.append(f"Multilayer root node not found on {material.name}.")
                 continue
             project_path = material.get("cp77_project_path")
-            depot_path = material.get("DepotPath")
+            depot_path = material.get("depotPath")
             object_generated = 0
             for index, layer in layer_nodes(
                 node_tree.nodes,

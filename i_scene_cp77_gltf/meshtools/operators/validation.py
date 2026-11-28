@@ -20,6 +20,7 @@ def _request(context, *, try_fix):
             check_missing_uv=bool(props.check_missing_uv),
             check_degenerate_faces=bool(props.check_degenerate_faces),
             check_degenerate_uvs=bool(props.check_degenerate_uvs),
+            check_garment_support=bool(props.check_garment_support),
             try_fix=bool(try_fix),
         ),
     )

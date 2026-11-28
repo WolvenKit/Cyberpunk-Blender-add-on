@@ -7,7 +7,7 @@ import bpy
 
 from ...assetio.documents import load_json_payload
 from ...assetio.index import IndexPolicy
-from ...assetio.paths import LocalPath, split_source_tree_root
+from ...assetio.paths import LocalPath, material_sidecar_path, split_source_tree_root
 from ...assetio.resources import MULTILAYER_DEFAULT_SETUP, get_multilayer_defaults_dir
 from ...bartmoss.scalar import clamp_scalar
 from ...blender.operator_results import OperationResult
@@ -80,8 +80,8 @@ def _default_material():
     material["MultilayerMask"] = _DEFAULT_MASK
     # It has no setup of its own until one is exported, and no depot until its layers use the depot's templates.
     material["MLSetup"] = ""
-    material["DepotPath"] = ""
-    material["sourcePath"] = ""
+    material["depotPath"] = ""
+    material["materialJson"] = ""
     material["cp77_project_path"] = ""
     return material
 
@@ -282,13 +282,13 @@ def create_multilayer_object(context, dimensions=1024):
 
 
 def _restore_material_paths(
-    material, mesh_existed, mesh_path, project_existed, project_path
+    material, json_existed, material_json, project_existed, project_path
 ):
     try:
-        if mesh_existed:
-            material["sourcePath"] = mesh_path
-        elif "sourcePath" in material:
-            del material["sourcePath"]
+        if json_existed:
+            material["materialJson"] = material_json
+        elif "materialJson" in material:
+            del material["materialJson"]
         if project_existed:
             material["cp77_project_path"] = project_path
         elif "cp77_project_path" in material:
@@ -339,19 +339,18 @@ def relocate_mesh_material(owner, context, filepath):
             logger=_LOG,
         )
         return {"CANCELLED"}
-    mesh_existed = "sourcePath" in material
+    json_existed = "materialJson" in material
     project_existed = "cp77_project_path" in material
-    mesh_original = material.get("sourcePath")
+    json_original = material.get("materialJson")
     project_original = material.get("cp77_project_path")
     try:
-        mesh_path = path.with_suffix("")
-        material["sourcePath"] = str(mesh_path)
+        material["materialJson"] = material_sidecar_path(path)
         material["cp77_project_path"] = str(project_raw) + os.sep
     except (AttributeError, ReferenceError, RuntimeError, TypeError) as error:
         _restore_material_paths(
             material,
-            mesh_existed,
-            mesh_original,
+            json_existed,
+            json_original,
             project_existed,
             project_original,
         )

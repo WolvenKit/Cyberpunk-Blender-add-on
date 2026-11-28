@@ -2,12 +2,10 @@ from .appearances import (
     CP77_OT_MeshAppearanceAdd,
     CP77_OT_MeshAppearanceAssign,
     CP77_OT_MeshAppearanceDisplay,
-    CP77_OT_MeshAppearanceMaterialAdd,
     CP77_OT_MeshAppearanceMaterialRemove,
     CP77_OT_MeshAppearanceRemove,
     CP77_OT_MeshAppearanceReset,
-    CP77_OT_MeshAppearanceUseAdd,
-    CP77_OT_MeshAppearanceUseRemove,
+    CP77_OT_MeshBuildMaterials,
 )
 from .modelling import (
     CP77_OT_MirrorVertexGroups,
@@ -60,8 +58,6 @@ MESH_OPERATOR_CLASSES = (
     CP77_OT_MeshAppearanceDisplay,
     CP77_OT_MeshAppearanceAssign,
     CP77_OT_MeshAppearanceReset,
-    CP77_OT_MeshAppearanceMaterialAdd,
     CP77_OT_MeshAppearanceMaterialRemove,
-    CP77_OT_MeshAppearanceUseAdd,
-    CP77_OT_MeshAppearanceUseRemove,
+    CP77_OT_MeshBuildMaterials,
 )

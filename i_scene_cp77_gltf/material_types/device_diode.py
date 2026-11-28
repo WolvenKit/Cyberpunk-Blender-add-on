@@ -67,9 +67,9 @@ def _link(links, source, target):
         links.new(source, target)
 
 
-def _is_vehicle_mesh(mesh_path):
-    """Whether a mesh sits in the depot's vehicles folders, whose meshes take the vehicle vertex streams"""
-    _root, depot_path = split_source_raw_root(str(mesh_path or ""))
+def _is_vehicle_mesh(material_json):
+    """Whether the material's mesh sits in the depot's vehicles folders, whose meshes take the vehicle vertex streams"""
+    _root, depot_path = split_source_raw_root(str(material_json or ""))
     return "vehicles" in backslash_depot_key(depot_path).split("\\")[:2]
 
 
@@ -404,7 +404,7 @@ class DeviceDiode(MaterialTypeBase):
             vehicle = value_socket(
                 nodes,
                 "CP77 Vehicle Mesh",
-                float(_is_vehicle_mesh(Mat.get("sourcePath", ""))),
+                float(_is_vehicle_mesh(Mat.get("materialJson", ""))),
                 (-300, -1250),
                 "Vehicle Mesh",
             )

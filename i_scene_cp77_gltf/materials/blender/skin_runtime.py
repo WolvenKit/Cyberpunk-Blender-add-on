@@ -7,7 +7,7 @@ import numpy as np
 
 from ...blender import shader_nodes
 from ...blender.identity import rna_identity, rna_is_live
-from ...blender.mesh import PREVIEW_ONLY_FLAG
+from ...blender.mesh import PREVIEW_ONLY_FLAG, move_before_armature
 from ...blender.naming import fit_id_name
 from ...blender.transactions import track_created_datablock
 from ...core.log import get_logger, log_once
@@ -425,21 +425,7 @@ def _ensure_wrinkle_modifier(obj, armature):
     modifier.name = _MODIFIER_NAME
     modifier.node_group = group
 
-    modifiers = obj.modifiers
-    wrinkle_index = next(
-        (index for index, item in enumerate(modifiers) if item is modifier),
-        -1,
-    )
-    armature_index = next(
-        (
-            index
-            for index, item in enumerate(modifiers)
-            if getattr(item, "type", None) == "ARMATURE"
-        ),
-        -1,
-    )
-    if wrinkle_index >= 0 and armature_index >= 0 and wrinkle_index > armature_index:
-        modifiers.move(wrinkle_index, armature_index)
+    move_before_armature(obj, modifier)
     return modifier
 
 
