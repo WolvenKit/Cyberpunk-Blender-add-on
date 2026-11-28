@@ -431,6 +431,26 @@ def xyzw_from_euler_xyz(pitch: float, roll: float, yaw: float) -> np.ndarray:
     )
 
 
+def xyzw_from_yaw_pitch_roll(yaw: float, pitch: float, roll: float) -> np.ndarray:
+    """The rotation turning roll about Y, then pitch about X, then yaw about Z, in radians"""
+    return multiply_xyzw(
+        axis_angle_xyzw((0.0, 0.0, 1.0), yaw),
+        multiply_xyzw(
+            axis_angle_xyzw((1.0, 0.0, 0.0), pitch),
+            axis_angle_xyzw((0.0, 1.0, 0.0), roll),
+        ),
+    )
+
+
+def yaw_pitch_roll_from_xyzw(rotation) -> tuple[float, float, float]:
+    """The yaw about Z, pitch about X and roll about Y, in radians, of a rotation that turns roll first"""
+    matrix = matrix_from_xyzw(rotation)
+    pitch = math.asin(float(np.clip(matrix[2][1], -1.0, 1.0)))
+    yaw = math.atan2(-matrix[0][1], matrix[1][1])
+    roll = math.atan2(-matrix[2][0], matrix[2][2])
+    return yaw, pitch, roll
+
+
 def matrix_from_xyzw(value) -> np.ndarray:
     x, y, z, w = (float(component) for component in value)
     length = math.sqrt(x * x + y * y + z * z + w * w)

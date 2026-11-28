@@ -73,6 +73,20 @@ def placements_near(left, right, epsilon: float = 1e-5, relative: float = 4e-7) 
     )
 
 
+def agreed_placement(placements):
+    """The placement every one of placements is near, None when none is given, raising ValueError when they differ"""
+    placements = list(placements)
+    if all(placement is None for placement in placements):
+        return None
+    first = placements[0]
+    if any(
+        placement is None or not placements_near(placement, first)
+        for placement in placements
+    ):
+        raise ValueError("The placements differ")
+    return first
+
+
 def scale_in_frame(rotation, scale) -> np.ndarray:
     """What scaling by scale does to something the 3x3 rotation turned, in its own turned frame"""
     turned = np.array([tuple(row)[:3] for row in rotation][:3], dtype=np.float64)

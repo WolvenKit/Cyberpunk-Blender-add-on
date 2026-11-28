@@ -53,10 +53,10 @@ def build_csr_columns(num_rows, entries, row_key, value_keys):
     return row_ptr, columns
 
 
-def float32_bit_keys(values):
-    """Return exact finite float32 bit patterns without modifying the input"""
+def float32_bit_keys(values, *, finite=True):
+    """Return exact float32 bit patterns without modifying the input, refusing non-finite values unless finite is off"""
     values = np.ascontiguousarray(values, dtype=np.float32)
-    if not np.all(np.isfinite(values)):
+    if finite and not np.all(np.isfinite(values)):
         raise ValueError("Attribute values must be finite float32 numbers.")
     return values.view(np.int32)
 
