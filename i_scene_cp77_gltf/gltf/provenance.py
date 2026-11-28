@@ -17,10 +17,8 @@ ORIGIN_EXTERNAL = "external"
 _PLUGIN_MESH_KEYS = frozenset(
     {
         "cp77_direct_document_metadata",
-        "cp77_direct_mesh_extras",
         "cp77_direct_node_extras",
         "cp77_direct_mesh_skin_binding",
-        "cp77_direct_mesh_source_rest_json",
         "cp77_material_name",
         "sourcePath",
     }
@@ -31,7 +29,6 @@ _PLUGIN_COLLECTION_KEYS = frozenset(
         "cp77_direct_document_metadata",
         "cp77_direct_mesh_skin_binding",
         "cp77_material_preparation_version",
-        "cp77_json_apps",
         "mesh",
     }
 )

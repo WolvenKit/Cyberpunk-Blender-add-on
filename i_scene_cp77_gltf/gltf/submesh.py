@@ -5,6 +5,9 @@ from functools import lru_cache
 
 SUBMESH_PATTERN = re.compile(r"submesh_(\d+)", re.IGNORECASE)
 LOD_PATTERN = re.compile(r"LOD_(\d+)", re.IGNORECASE)
+# WolvenKit names a double-sided submesh with this suffix and rebuilds it from that name.
+DOUBLED_SUFFIX = "_doubled"
+_DOUBLED_PATTERN = re.compile(r"_doubled(?:\.\d+)?$", re.IGNORECASE)
 
 
 def submesh_index_from_name(name, fallback=None):
@@ -17,9 +20,18 @@ def lod_from_name(name, fallback=1):
     return int(match.group(1)) if match else fallback
 
 
-def submesh_name(index, lod=1):
-    """The name a mesh exports under as submesh index of detail level lod"""
-    return f"submesh_{int(index):02d}_LOD_{int(lod)}"
+def is_doubled(name) -> bool:
+    """Whether a submesh's name marks it double-sided"""
+    return bool(_DOUBLED_PATTERN.search(str(name or "")))
+
+
+def submesh_name(index, lod=1, *, doubled=False, count=0):
+    """The name a mesh exports under as submesh index of count, of detail level lod, double-sided ones keeping _doubled"""
+    # WolvenKit orders submeshes by name, so every index takes as many digits as the last one (two at least).
+    digits = max(2, len(str(max(int(count) - 1, 0))))
+    return f"submesh_{int(index):0{digits}d}_LOD_{int(lod)}" + (
+        DOUBLED_SUFFIX if doubled else ""
+    )
 
 
 @lru_cache(maxsize=4096)

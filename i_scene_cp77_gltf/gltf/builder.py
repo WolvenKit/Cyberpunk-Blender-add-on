@@ -50,9 +50,10 @@ class GLBBuilder:
         matrix_column_major: bool = False,
         include_bounds: bool = True,
         target: int | None = None,
+        finite: bool = True,
     ) -> int:
         array = np.asarray(values, dtype="<f4")
-        if not np.all(np.isfinite(array)):
+        if finite and not np.all(np.isfinite(array)):
             raise self.error_type(
                 f"Accessor {name or accessor_type!r} contains non-finite values."
             )

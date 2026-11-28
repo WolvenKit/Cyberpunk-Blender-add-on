@@ -137,7 +137,8 @@ def validate_mesh_arrays(attributes, indices, *, joint_count=0, allow_unweighted
             raise ValueError(
                 f"{name} has an invalid shape {values.shape} for {count} vertices."
             )
-        if not np.all(np.isfinite(values)):
+        # The game stores some UVs at infinity.
+        if not name.startswith("TEXCOORD_") and not np.all(np.isfinite(values)):
             raise ValueError(f"{name} contains non-finite values.")
         if name.startswith("COLOR_"):
             if values.shape[1] not in (3, 4) or np.any((values < 0) | (values > 1)):
