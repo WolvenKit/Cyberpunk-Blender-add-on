@@ -5,6 +5,10 @@ from .animation.services.animgraph.schema_loader import (
     load_animgraph_schema,
 )
 from .animtools.registration import register_animtools, unregister_animtools
+from .blender.entity.registration import (
+    register_entity_records,
+    unregister_entity_records,
+)
 from .collisiontools.registration import (
     register_collisiontools,
     unregister_collisiontools,
@@ -29,7 +33,6 @@ from .inktools.registration import register_inktools, unregister_inktools
 from .materialtools.registration import register_materialtools, unregister_materialtools
 from .meshtools.registration import register_meshtools, unregister_meshtools
 from .scenetools.registration import register_scenetools, unregister_scenetools
-from .scriptman import register_scriptman, unregister_scriptman
 
 _manifest_version = get_addon_version()
 if _manifest_version != RUNTIME_BUILD:
@@ -45,13 +48,13 @@ _REGISTRATION_STEPS = (
     (register_prefs, unregister_prefs),
     (register_notifications, unregister_notifications),
     (register_props, unregister_props),
+    (register_entity_records, unregister_entity_records),
     (load_animgraph_schema, clear_animgraph_schema),
     (register_animtools, unregister_animtools),
     (register_collisiontools, unregister_collisiontools),
     (register_importers, unregister_importers),
     (register_inktools, unregister_inktools),
     (register_exporters, unregister_exporters),
-    (register_scriptman, unregister_scriptman),
     (register_meshtools, unregister_meshtools),
     (register_materialtools, unregister_materialtools),
     (register_enttools, unregister_enttools),
